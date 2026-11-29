@@ -160,6 +160,20 @@ func TestEvaluateRequestMalformedDenies(t *testing.T) {
 	require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
 }
 
+func TestEvaluateRequestDeniesCaseVariantKeys(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	req := newJSONRequest(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","METHOD":"tools/list","params":{"name":"delete_repo"}}`)
+	tr := &Trace{Server: s.Name}
+	resp, err := p.EvaluateRequest(s, req, tr)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, tr.Messages, 1)
+	require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+	require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
+}
+
 func TestEvaluateRequestBatchAllAllowed(t *testing.T) {
 	p := newTestPolicy(t)
 	s := p.MatchServer(newJSONRequest(t, "{}"))
