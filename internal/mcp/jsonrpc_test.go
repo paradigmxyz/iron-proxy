@@ -38,6 +38,35 @@ func TestDecodeJSONRPCMalformed(t *testing.T) {
 	}
 }
 
+func TestDecodeJSONRPCRejectsAmbiguousKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"case-variant method", `{"jsonrpc":"2.0","id":1,"method":"tools/call","METHOD":"tools/list"}`},
+		{"case-variant params", `{"method":"tools/call","params":{"name":"a"},"Params":{"name":"b"}}`},
+		{"case-variant tool name", `{"method":"tools/call","params":{"name":"a","NAME":"b"}}`},
+		{"case-variant argument", `{"method":"tools/call","params":{"name":"a","arguments":{"repo":"x","Repo":"y"}}}`},
+		{"exact duplicate", `{"method":"tools/call","method":"tools/list"}`},
+		{"unicode fold", "{\"params\":{},\"param\u017f\":{}}"},
+		{"nested in array", `{"method":"tools/call","params":{"name":"a","arguments":{"l":[{"k":1,"K":2}]}}}`},
+		{"in batch", `[{"method":"tools/list"},{"method":"tools/call","Method":"x"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := decodeJSONRPC([]byte(tc.body))
+			require.ErrorIs(t, err, errMalformedJSONRPC)
+		})
+	}
+}
+
+func TestDecodeJSONRPCAllowsDistinctKeysAcrossObjects(t *testing.T) {
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"name":"y","a":[{"name":1},{"name":2}]}}}`)
+	msgs, _, err := decodeJSONRPC(body)
+	require.NoError(t, err)
+	require.Equal(t, "tools/call", msgs[0].Method)
+}
+
 func TestExtractToolCallName(t *testing.T) {
 	params := json.RawMessage(`{"name":"create_issue","arguments":{"owner":"ironsh"}}`)
 	name, args, rawArgs, ok := extractToolCallName(params)

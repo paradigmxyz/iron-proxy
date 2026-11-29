@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"unicode"
+	"unicode/utf8"
 )
 
 // MCP JSON-RPC method names that the policy handles structurally.
@@ -43,6 +46,9 @@ func decodeJSONRPC(body []byte) ([]rpcMessage, bool, error) {
 	if len(trimmed) == 0 {
 		return nil, false, errMalformedJSONRPC
 	}
+	if err := checkObjectKeys(trimmed); err != nil {
+		return nil, trimmed[0] == '[', fmt.Errorf("%w: %v", errMalformedJSONRPC, err)
+	}
 	if trimmed[0] == '[' {
 		var batch []rpcMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
@@ -58,6 +64,92 @@ func decodeJSONRPC(body []byte) ([]rpcMessage, bool, error) {
 		return nil, false, fmt.Errorf("%w: %v", errMalformedJSONRPC, err)
 	}
 	return []rpcMessage{single}, false, nil
+}
+
+// checkObjectKeys rejects JSON containing an object, at any depth, with two
+// keys that encoding/json would map to the same struct field. encoding/json
+// matches keys case-insensitively and keeps the last match, while most other
+// parsers treat keys case-sensitively, so such bodies can be read one way by
+// the policy and another way by the upstream.
+func checkObjectKeys(data []byte) error {
+	type frame struct {
+		keys      map[string]struct{} // nil for arrays
+		expectKey bool
+	}
+	var stack []*frame
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].expectKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].expectKey {
+			top := stack[n-1]
+			if tok == json.Delim('}') {
+				stack = stack[:n-1]
+				valueDone()
+				continue
+			}
+			key, ok := tok.(string)
+			if !ok {
+				return fmt.Errorf("unexpected token %v", tok)
+			}
+			folded := foldKey(key)
+			if _, dup := top.keys[folded]; dup {
+				return fmt.Errorf("duplicate object key %q", key)
+			}
+			top.keys[folded] = struct{}{}
+			top.expectKey = false
+			continue
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{keys: map[string]struct{}{}, expectKey: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim(']'):
+			stack = stack[:len(stack)-1]
+			valueDone()
+		default:
+			valueDone()
+		}
+	}
+}
+
+// foldKey mirrors encoding/json's key folding so two keys fold equal exactly
+// when encoding/json would match them to the same field.
+func foldKey(s string) string {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if 'a' <= c && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			out = append(out, c)
+			i++
+			continue
+		}
+		r, n := utf8.DecodeRuneInString(s[i:])
+		for {
+			r2 := unicode.SimpleFold(r)
+			if r2 <= r {
+				r = r2
+				break
+			}
+			r = r2
+		}
+		out = utf8.AppendRune(out, r)
+		i += n
+	}
+	return string(out)
 }
 
 // errorResponseBody builds a JSON-RPC error response body for a single
