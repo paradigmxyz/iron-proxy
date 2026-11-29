@@ -177,7 +177,11 @@ func (s *Server) bridge(nc ssh.NewChannel, sess *session, remote string) {
 		return
 	}
 	// Upstream EOF is relayed once both streams drain, and the downstream
-	// channel closes only after exit-status requests are delivered.
+	// channel closes only after exit-status requests are delivered and any
+	// in-flight downstream request has been answered. replying covers the span
+	// from forwarding a request to replying, so a fast upstream that finishes
+	// before the reply cannot close the channel under the client.
+	var replying sync.Mutex
 	var output sync.WaitGroup
 	output.Add(2)
 	go func() { defer output.Done(); _, _ = io.Copy(down, up) }()
@@ -196,7 +200,9 @@ func (s *Server) bridge(nc ssh.NewChannel, sess *session, remote string) {
 		output.Wait()
 		_ = down.CloseWrite() // fails only if the channel is already closed
 		<-requests
+		replying.Lock()
 		_ = down.Close()
+		replying.Unlock()
 	}()
 	input := make(chan struct{})
 	go func() { defer close(input); _, _ = io.Copy(up, down); _ = up.CloseWrite() }()
@@ -211,9 +217,13 @@ func (s *Server) bridge(nc ssh.NewChannel, sess *session, remote string) {
 			_ = req.Reply(false, nil) // client may already be gone
 			continue
 		}
+		// SendRequest returns once upstream replies or its channel closes,
+		// so the closer above cannot wait on this lock indefinitely.
+		replying.Lock()
 		ok, err := up.SendRequest(req.Type, req.WantReply, req.Payload)
 		s.audit(started, remote, sess, req.Type, detail, "ssh_policy", err)
 		_ = req.Reply(ok, nil) // client may already be gone
+		replying.Unlock()
 	}
 	_ = up.Close()
 	<-closed
