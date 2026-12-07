@@ -252,7 +252,7 @@ func (g *GCPAuth) loadTokenSource(ctx context.Context) (oauth2.TokenSource, erro
 // keyfiles (oauth2.googleapis.com/token) and the GCE/GKE metadata server
 // endpoints clients hit when they believe they are running on GCP.
 func isTokenEndpoint(req *http.Request) bool {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	var path string
 	if req.URL != nil {
 		path = req.URL.Path

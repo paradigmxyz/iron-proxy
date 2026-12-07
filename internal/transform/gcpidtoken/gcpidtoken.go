@@ -282,7 +282,7 @@ func stubRequest(req *http.Request) (audience string, kind string, ok bool) {
 }
 
 func metadataIdentityAudience(req *http.Request) (string, bool) {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	if host != "metadata.google.internal" && host != "169.254.169.254" {
 		return "", false
 	}
@@ -304,7 +304,7 @@ func metadataIdentityAudience(req *http.Request) (string, bool) {
 }
 
 func jwtBearerIDTokenAudience(req *http.Request) (string, bool) {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	path := ""
 	if req.URL != nil {
 		path = req.URL.Path
