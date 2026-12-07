@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironsh/iron-proxy/internal/certcache"
@@ -67,7 +68,11 @@ type Proxy struct {
 	// 443 in production so a client-supplied CONNECT port cannot pivot an
 	// allowlisted hostname onto a different port. Overridable in tests.
 	sniUpstreamPort string
-	ready           func() bool
+	// tunnelHandshakeTimeout bounds protocol peeking, SOCKS5 negotiation, and
+	// MITM TLS handshakes on tunnel connections. Zero uses
+	// defaultTunnelHandshakeTimeout. Overridable in tests.
+	tunnelHandshakeTimeout atomic.Int64
+	ready                  func() bool
 }
 
 const notReadyMessage = "proxy is not ready: awaiting control-plane config"

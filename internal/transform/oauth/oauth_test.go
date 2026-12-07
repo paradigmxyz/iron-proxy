@@ -623,6 +623,60 @@ tokens:
 	require.Equal(t, 0, srv.Calls(), "the real token endpoint must not be hit when stubbing")
 }
 
+func TestStubsTokenEndpointCaseInsensitive(t *testing.T) {
+	srv := newTokenServer(t, nil)
+
+	cases := []struct {
+		name          string
+		tokenEndpoint string
+		reqHost       string
+		reqURL        string
+	}{
+		{
+			name:          "uppercase request host",
+			tokenEndpoint: "https://auth.example.com/oauth/token",
+			reqHost:       "AUTH.EXAMPLE.COM",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+		{
+			name:          "mixed case request host with port",
+			tokenEndpoint: "https://auth.example.com/oauth/token",
+			reqHost:       "Auth.Example.Com:443",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+		{
+			name:          "uppercase configured endpoint host",
+			tokenEndpoint: "https://AUTH.EXAMPLE.COM/oauth/token",
+			reqHost:       "auth.example.com",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+tc.tokenEndpoint+`"
+    rules:
+      - host: "auth.example.com"
+`, ccBuilder())
+
+			req := newRequest(t, http.MethodPost, tc.reqURL)
+			req.Host = tc.reqHost
+			tctx := newContext()
+			res, err := o.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionStub, res.Action)
+			require.Empty(t, req.Header.Get("Authorization"))
+			require.Equal(t, "oauth2_token_endpoint", tctx.DrainAnnotations()["stubbed"])
+			require.Equal(t, 0, srv.Calls())
+		})
+	}
+}
+
 // A non-token path on the token endpoint host is not stubbed.
 func TestDoesNotStubOtherPaths(t *testing.T) {
 	srv := newTokenServer(t, nil)

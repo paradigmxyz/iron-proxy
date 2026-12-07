@@ -213,7 +213,9 @@ func extractToolCallName(params json.RawMessage) (string, any, json.RawMessage, 
 		return p.Name, nil, nil, true
 	}
 	var args any
-	if err := json.Unmarshal(p.Arguments, &args); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(p.Arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
 		return p.Name, nil, p.Arguments, true
 	}
 	return p.Name, args, p.Arguments, true

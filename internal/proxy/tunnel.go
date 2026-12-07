@@ -25,6 +25,18 @@ import (
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
+// defaultTunnelHandshakeTimeout bounds protocol peeking, SOCKS5 negotiation,
+// and MITM TLS handshakes on accepted tunnel connections so a stalled client
+// cannot hold a socket and goroutine open indefinitely.
+const defaultTunnelHandshakeTimeout = 5 * time.Second
+
+func (p *Proxy) handshakeTimeout() time.Duration {
+	if d := time.Duration(p.tunnelHandshakeTimeout.Load()); d > 0 {
+		return d
+	}
+	return defaultTunnelHandshakeTimeout
+}
+
 // listenTunnel starts the CONNECT/SOCKS5 tunnel listener.
 func (p *Proxy) listenTunnel() error {
 	ln, err := net.Listen("tcp", p.tunnelAddr)
@@ -52,11 +64,17 @@ func (p *Proxy) listenTunnel() error {
 // handleTunnel peeks at the first byte to dispatch to HTTP proxy or SOCKS5.
 // This is the single logging point for tunnel connection errors.
 func (p *Proxy) handleTunnel(conn net.Conn) {
+	if err := conn.SetReadDeadline(time.Now().Add(p.handshakeTimeout())); err != nil {
+		p.logger.Debug("tunnel set peek deadline error", slog.String("error", err.Error()))
+		_ = conn.Close() // connection is unusable after deadline setup failure
+		return
+	}
+
 	br := bufio.NewReader(conn)
 	first, err := br.Peek(1)
 	if err != nil {
 		p.logger.Debug("tunnel peek error", slog.String("error", err.Error()))
-		conn.Close()
+		_ = conn.Close() // peek failed; closing to release socket
 		return
 	}
 
@@ -76,6 +94,14 @@ func (p *Proxy) handleTunnel(conn net.Conn) {
 		if err := p.handleSOCKS5(conn, br); err != nil {
 			p.logger.Debug("tunnel socks5 error", slog.String("error", err.Error()))
 		}
+		return
+	}
+
+	// Clear the initial peek deadline before handing off to http.Server,
+	// which manages its own ReadHeaderTimeout and IdleTimeout.
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		p.logger.Debug("tunnel clear peek deadline error", slog.String("error", err.Error()))
+		_ = conn.Close() // cannot hand off connection with stale deadline
 		return
 	}
 
@@ -289,6 +315,10 @@ func (p *Proxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) error {
 		return fmt.Errorf("write success reply: %w", err)
 	}
 
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear socks5 deadline: %w", err)
+	}
+
 	return p.serveTunnel(conn, target, tunnelInfo)
 }
 
@@ -393,9 +423,15 @@ func (p *Proxy) serveTunnel(clientConn net.Conn, target string, tunnelInfo *tran
 }
 
 func (p *Proxy) serveTunnelWithReader(clientConn net.Conn, br *bufio.Reader, target string, tunnelInfo *transform.TunnelInfo) error {
+	if err := clientConn.SetReadDeadline(time.Now().Add(p.handshakeTimeout())); err != nil {
+		return fmt.Errorf("set tunnel peek deadline: %w", err)
+	}
 	first, err := br.Peek(1)
 	if err != nil {
 		return fmt.Errorf("peek client protocol: %w", err)
+	}
+	if err := clientConn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("clear tunnel peek deadline: %w", err)
 	}
 
 	// Wrap the conn so the peeked byte is not lost.
@@ -429,7 +465,10 @@ func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, tunnelInfo *t
 	})
 	defer func() { _ = tlsConn.Close() }()
 
-	if err := tlsConn.HandshakeContext(context.Background()); err != nil {
+	hsCtx, cancel := context.WithTimeout(p.shutdownCtx, p.handshakeTimeout())
+	defer cancel()
+
+	if err := tlsConn.HandshakeContext(hsCtx); err != nil {
 		return fmt.Errorf("TLS handshake for %s: %w", target, err)
 	}
 

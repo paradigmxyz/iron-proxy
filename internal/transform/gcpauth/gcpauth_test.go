@@ -505,8 +505,10 @@ func TestGCPAuth_StubsMetadataServerToken(t *testing.T) {
 
 	urls := []string{
 		"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+		"http://METADATA.GOOGLE.INTERNAL/computeMetadata/v1/instance/service-accounts/default/token",
 		"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/sa@p.iam.gserviceaccount.com/token",
 		"http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+		"https://OAUTH2.GOOGLEAPIS.COM/token",
 	}
 	for _, u := range urls {
 		t.Run(u, func(t *testing.T) {
