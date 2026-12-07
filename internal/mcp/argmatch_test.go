@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,8 +47,40 @@ func TestClauseEvaluateScalarTypes(t *testing.T) {
 	require.Len(t, clauses, 1)
 
 	require.True(t, clauses[0].evaluate(map[string]any{"n": float64(5)}))
+	require.True(t, clauses[0].evaluate(map[string]any{"n": json.Number("5")}))
+	require.True(t, clauses[0].evaluate(map[string]any{"n": json.Number("5.0")}))
 	require.False(t, clauses[0].evaluate(map[string]any{"n": float64(6)}))
 	require.False(t, clauses[0].evaluate(map[string]any{"n": "5"}))
+}
+
+func TestClauseEvaluateLargeIntegerExact(t *testing.T) {
+	const allowedID int64 = 9000000000000000000
+
+	clauses, err := compileClauses([]ClauseConfig{
+		{Path: "account_id", Equals: allowedID},
+	}, "test")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "exact match", raw: "9000000000000000000", want: true},
+		{name: "above within float64 ulp", raw: "9000000000000000511", want: false},
+		{name: "below within float64 ulp", raw: "8999999999999999489", want: false},
+		{name: "off by one", raw: "9000000000000000001", want: false},
+		{name: "decimal variant above 2^53", raw: "9000000000000000511.0", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := json.RawMessage(`{"name":"get_account","arguments":{"account_id":` + tc.raw + `}}`)
+			_, args, _, ok := extractToolCallName(params)
+			require.True(t, ok)
+			require.Equal(t, tc.want, clauses[0].evaluate(args))
+		})
+	}
 }
 
 func TestClauseEvaluateRegex(t *testing.T) {
