@@ -916,3 +916,64 @@ func TestServeOneHTTPConn_HijackWaitsForHandler(t *testing.T) {
 		t.Fatal("serveOneHTTPConn did not return after the hijacking handler finished")
 	}
 }
+
+func TestTunnel_HandshakeTimeouts(t *testing.T) {
+	p, tunnelAddr, _ := startTunnelProxy(t, nil)
+	p.tunnelHandshakeTimeout.Store(int64(100 * time.Millisecond))
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, conn net.Conn)
+	}{
+		{
+			name:  "stalled initial peek",
+			setup: func(t *testing.T, conn net.Conn) {},
+		},
+		{
+			name: "stalled socks5 negotiation",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := conn.Write([]byte{0x05})
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "stalled after CONNECT 200",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := fmt.Fprintf(conn, "CONNECT stall.example.com:443 HTTP/1.1\r\nHost: stall.example.com:443\r\n\r\n")
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
+			},
+		},
+		{
+			name: "stalled MITM TLS handshake",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := fmt.Fprintf(conn, "CONNECT stall.example.com:443 HTTP/1.1\r\nHost: stall.example.com:443\r\n\r\n")
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
+				_, err = conn.Write([]byte{0x16})
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			tc.setup(t, conn)
+
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 1)
+			_, err = conn.Read(buf)
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
