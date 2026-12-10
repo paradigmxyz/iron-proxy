@@ -2,6 +2,7 @@ package gcpauth
 
 import (
 	"context"
+	"net/http"
 
 	"golang.org/x/oauth2"
 
@@ -16,4 +17,13 @@ func withOutboundHTTPClient(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, oauth2.HTTPClient, transform.NewOutboundClient())
+}
+
+// outboundHTTPClient returns an HTTP client backed by the installed outbound
+// dialer, or http.DefaultClient when no dialer is installed.
+func outboundHTTPClient() *http.Client {
+	if transform.OutboundDialer() == nil {
+		return http.DefaultClient
+	}
+	return transform.NewOutboundClient()
 }

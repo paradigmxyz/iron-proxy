@@ -330,12 +330,17 @@ transforms:
   # Federation, etc.) and the agent never sees them. The agent SDK can run
   # with any stub credentials: gcp_auth stubs the OAuth2 token endpoint and
   # the metadata server, then injects the real bearer token on outbound
-  # requests. The subject field is rejected with this provider because
-  # metadata-server credentials cannot perform domain-wide delegation.
+  # requests. Set impersonate_service_account to mint short-lived access
+  # tokens for another service account via the IAM Credentials API (requires
+  # roles/iam.serviceAccountTokenCreator on the target service account).
+  # The subject field is rejected with this provider because metadata-server
+  # credentials cannot perform domain-wide delegation.
   # - name: gcp_auth
   #   config:
   #     credentials_provider:
   #       type: workload_identity
+  #       # Optional: impersonate a target service account via IAM Credentials API.
+  #       # impersonate_service_account: "prowler@my-project.iam.gserviceaccount.com"
   #     scopes:
   #       - "https://www.googleapis.com/auth/cloud-platform"
   #     rules:

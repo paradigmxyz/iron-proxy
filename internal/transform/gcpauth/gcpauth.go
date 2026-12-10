@@ -10,7 +10,9 @@
 //     The "workload_identity" type defers to Google Application Default
 //     Credentials, which resolves GKE Workload Identity via the metadata
 //     server, GOOGLE_APPLICATION_CREDENTIALS keyfiles, and Workload Identity
-//     Federation external_account JSON.
+//     Federation external_account JSON. Setting impersonate_service_account
+//     uses those ADC credentials to mint short-lived access tokens for the
+//     target service account via the IAM Credentials API.
 //
 // Token minting, caching, and refresh are delegated to
 // golang.org/x/oauth2/google — the same code path the official GCP SDKs use.
@@ -145,6 +147,9 @@ func newFromConfig(c config, logger *slog.Logger, readFile func(string) ([]byte,
 			return tokenSourceFromKeyfile(ctx, []byte(v), scopes, subject)
 		}
 	case hasProvider:
+		if err := validateCredentialsProvider(c.CredentialsProvider); err != nil {
+			return nil, fmt.Errorf("gcp_auth: %w", err)
+		}
 		providerNode := c.CredentialsProvider
 		scopes := c.Scopes
 		tsLoader = func(ctx context.Context) (oauth2.TokenSource, string, error) {
@@ -222,7 +227,12 @@ func (g *GCPAuth) mintToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tok, err := ts.Token()
+	var tok *oauth2.Token
+	if cts, ok := ts.(contextTokenSource); ok {
+		tok, err = cts.TokenContext(ctx)
+	} else {
+		tok, err = ts.Token()
+	}
 	if err != nil {
 		return "", fmt.Errorf("minting GCP access token: %w", err)
 	}
