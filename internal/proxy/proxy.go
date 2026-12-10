@@ -577,7 +577,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	var replayBody []byte
 	replayable := false
 	responseRetryEnabled := p.responseRetryHandler != nil && responseRetryEligible(upstreamReq)
-	if responseRetryEnabled {
+	// Buffer small bodies even without response retry so the transport can
+	// replay them when an HTTP/2 upstream refuses the stream (REFUSED_STREAM).
+	if responseRetryEligible(upstreamReq) {
 		upstreamReq.Body, replayBody, replayable, err = prepareReplayBody(
 			upstreamReq.Body,
 			upstreamReq.ContentLength,
@@ -592,6 +594,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 		if replayable {
 			upstreamReq.ContentLength = int64(len(replayBody))
+			if len(replayBody) == 0 {
+				upstreamReq.Body = http.NoBody
+			}
+			upstreamReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(replayBody)), nil
+			}
 		}
 	}
 
@@ -619,6 +627,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 			replayReq := upstreamReq.Clone(r.Context())
 			replayReq.Body = io.NopCloser(bytes.NewReader(replayBody))
 			replayReq.ContentLength = int64(len(replayBody))
+			// The authorized replay must reach upstream at most once.
+			replayReq.GetBody = nil
 			replayReq.Header = upstreamReq.Header.Clone()
 			for name, values := range decision.Headers {
 				replayReq.Header.Del(name)
