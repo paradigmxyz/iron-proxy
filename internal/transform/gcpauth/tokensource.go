@@ -136,7 +136,14 @@ func buildWorkloadIdentityWith(
 		}
 	}
 
-	ctx = withOutboundHTTPClient(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+
+	// Use a lifecycle context (not the first request's context) for ADC so
+	// file-backed token sources retained across requests do not fail future
+	// refreshes once the first request completes.
+	adcCtx := withOutboundHTTPClient(context.Background())
 	adcScopes := scopes
 	if cfg.ImpersonateServiceAccount != "" {
 		// Source credentials must be able to call iamcredentials.googleapis.com;
@@ -144,7 +151,7 @@ func buildWorkloadIdentityWith(
 		adcScopes = []string{iamCredentialsScope}
 	}
 
-	creds, err := findDefaultCreds(ctx, adcScopes...)
+	creds, err := findDefaultCreds(adcCtx, adcScopes...)
 	if err != nil {
 		return nil, "", fmt.Errorf("loading GCP default credentials: %w", err)
 	}

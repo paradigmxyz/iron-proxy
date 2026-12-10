@@ -495,6 +495,66 @@ func TestImpersonatedTokenSource_RespectsContextCancellation(t *testing.T) {
 	})
 }
 
+type ctxBoundTokenSource struct {
+	ctx context.Context
+}
+
+func (c *ctxBoundTokenSource) Token() (*oauth2.Token, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &oauth2.Token{AccessToken: "live-src-token", TokenType: "Bearer"}, nil
+}
+
+func TestBuildWorkloadIdentity_ImpersonationRefreshSurvivesFirstRequestCancel(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		expiry := time.Now().Add(-time.Minute).UTC()
+		tok := "first-expired-token"
+		if n > 1 {
+			expiry = time.Now().Add(time.Hour).UTC()
+			tok = "second-fresh-token"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"accessToken": tok,
+			"expireTime":  expiry.Format(time.RFC3339),
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	findCreds := func(adcCtx context.Context, _ ...string) (*google.Credentials, error) {
+		return &google.Credentials{
+			TokenSource: &ctxBoundTokenSource{ctx: adcCtx},
+		}, nil
+	}
+
+	firstReqCtx, cancelFirstReq := context.WithCancel(context.Background())
+	node := yamlFromString(t, `
+type: workload_identity
+impersonate_service_account: prowler@my-project.iam.gserviceaccount.com
+`)
+	ts, _, err := buildWorkloadIdentityWith(firstReqCtx, node, []string{iamCredentialsScope}, findCreds, srv.URL, srv.Client())
+	require.NoError(t, err)
+
+	cts, ok := ts.(contextTokenSource)
+	require.True(t, ok)
+
+	tok1, err := cts.TokenContext(firstReqCtx)
+	require.NoError(t, err)
+	require.Equal(t, "first-expired-token", tok1.AccessToken)
+
+	// Simulate the first request completing and canceling its context.
+	cancelFirstReq()
+
+	// Subsequent refresh with a live request context must still succeed.
+	tok2, err := cts.TokenContext(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "second-fresh-token", tok2.AccessToken)
+	require.Equal(t, int64(2), calls.Load())
+}
+
 func TestBuildWorkloadIdentity_ImpersonationUsesOutboundDialer(t *testing.T) {
 	var dialCalled atomic.Bool
 	transform.SetOutboundDialer(func(_ context.Context, _, _ string) (net.Conn, error) {
