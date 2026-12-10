@@ -1,21 +1,18 @@
 package secrets
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -34,7 +31,6 @@ const (
 )
 
 var (
-	crc32cTable   = crc32.MakeTable(crc32.Castagnoli)
 	gcpProjectRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.:-]*$`)
 	gcpSecretIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	gcpVersionRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -272,8 +268,7 @@ func (r *gcpSMBuilder) fetchSecret(
 
 	var accessResp struct {
 		Payload *struct {
-			Data       string          `json:"data"`
-			DataCRC32C json.RawMessage `json:"dataCrc32c"`
+			Data string `json:"data"`
 		} `json:"payload"`
 	}
 	if err := json.Unmarshal(body, &accessResp); err != nil {
@@ -286,17 +281,6 @@ func (r *gcpSMBuilder) fetchSecret(
 	decoded, err := base64.StdEncoding.DecodeString(accessResp.Payload.Data)
 	if err != nil {
 		return "", fmt.Errorf("decoding GCP secret %q payload: invalid base64", resourceName)
-	}
-
-	wantCRC, hasCRC, err := parseCRC32C(accessResp.Payload.DataCRC32C)
-	if err != nil {
-		return "", fmt.Errorf("parsing GCP secret %q checksum: %w", resourceName, err)
-	}
-	if hasCRC {
-		gotCRC := int64(crc32.Checksum(decoded, crc32cTable))
-		if gotCRC != wantCRC {
-			return "", fmt.Errorf("GCP secret %q failed CRC32C integrity check", resourceName)
-		}
 	}
 
 	if len(decoded) == 0 {
@@ -430,24 +414,4 @@ func resolveGCPSMSecret(cfg gcpSMConfig) (resourceName, location string, err err
 		return fmt.Sprintf("projects/%s/locations/%s/secrets/%s/versions/%s", project, location, secretID, version), location, nil
 	}
 	return fmt.Sprintf("projects/%s/secrets/%s/versions/%s", project, secretID, version), "", nil
-}
-
-func parseCRC32C(raw json.RawMessage) (int64, bool, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return 0, false, nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return 0, false, err
-		}
-		if s == "" {
-			return 0, false, nil
-		}
-		v, err := strconv.ParseInt(s, 10, 64)
-		return v, true, err
-	}
-	v, err := strconv.ParseInt(string(trimmed), 10, 64)
-	return v, true, err
 }

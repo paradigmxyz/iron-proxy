@@ -10,14 +10,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -77,11 +75,9 @@ func startFakeTokenServer(t *testing.T, token string) (*httptest.Server, *atomic
 }
 
 func encodeGCPSMPayload(secret string) map[string]any {
-	crc := int64(crc32.Checksum([]byte(secret), crc32cTable))
 	return map[string]any{
 		"payload": map[string]any{
-			"data":       base64.StdEncoding.EncodeToString([]byte(secret)),
-			"dataCrc32c": strconv.FormatInt(crc, 10),
+			"data": base64.StdEncoding.EncodeToString([]byte(secret)),
 		},
 	}
 }
@@ -623,54 +619,6 @@ json_key: api_key
 	require.Equal(t, "sk-gcp-123", val)
 }
 
-func TestGCPSMBuilder_CRC32CFormats(t *testing.T) {
-	const secretVal = "crc-test-secret"
-	crc := int64(crc32.Checksum([]byte(secretVal), crc32cTable))
-	b64 := base64.StdEncoding.EncodeToString([]byte(secretVal))
-
-	cases := []struct {
-		name string
-		body string
-	}{
-		{
-			name: "string crc32c",
-			body: fmt.Sprintf(`{"payload":{"data":%q,"dataCrc32c":%q}}`, b64, strconv.FormatInt(crc, 10)),
-		},
-		{
-			name: "numeric crc32c",
-			body: fmt.Sprintf(`{"payload":{"data":%q,"dataCrc32c":%d}}`, b64, crc),
-		},
-		{
-			name: "omitted crc32c",
-			body: fmt.Sprintf(`{"payload":{"data":%q}}`, b64),
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			smSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, tc.body)
-			}))
-			defer smSrv.Close()
-
-			b := newGCPSMBuilder(nil)
-			b.defaultCredentials = func(context.Context, ...string) (*google.Credentials, error) {
-				return &google.Credentials{
-					TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok"}),
-				}, nil
-			}
-			b.endpointFor = func(string) string { return smSrv.URL }
-
-			src, err := b.Build(mustYAMLNode(t, "type: gcp_sm\nproject: p\nsecret: s\n"))
-			require.NoError(t, err)
-			val, err := src.Get(context.Background())
-			require.NoError(t, err)
-			require.Equal(t, secretVal, val)
-		})
-	}
-}
-
 func TestGCPSMBuilder_FetchErrorsAndSecretConfinement(t *testing.T) {
 	const canarySecret = "TOP_SECRET_CANARY_VALUE_99999"
 
@@ -723,12 +671,6 @@ func TestGCPSMBuilder_FetchErrorsAndSecretConfinement(t *testing.T) {
 			statusCode: http.StatusOK,
 			body:       `{"payload":{"data":"!!!` + canarySecret + `!!!"}}`,
 			wantErr:    "invalid base64",
-		},
-		{
-			name:       "CRC32C mismatch does not leak secret",
-			statusCode: http.StatusOK,
-			body:       fmt.Sprintf(`{"payload":{"data":%q,"dataCrc32c":"1"}}`, base64.StdEncoding.EncodeToString([]byte(canarySecret))),
-			wantErr:    "failed CRC32C integrity check",
 		},
 		{
 			name:       "empty secret payload",
