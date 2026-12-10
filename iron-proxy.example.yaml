@@ -225,6 +225,34 @@ transforms:
         #   rules:
         #     - host: "api.example.com"
 
+        # Replace mode with Google Cloud Secret Manager (service account keyfile):
+        # - source:
+        #     type: gcp_sm
+        #     project: "my-gcp-project"
+        #     secret: "my-api-key"
+        #     version: "latest"                        # optional, defaults to "latest"
+        #     keyfile_path: "/etc/iron-proxy/sa.json"  # or nested keyfile: { type: env, var: ... }
+        #     json_key: "api_key"                      # optional, extract a field from a JSON secret
+        #     ttl: "15m"                               # optional, re-fetch interval; 0 = no refresh
+        #   replace:
+        #     proxy_value: "proxy-token-gcp-sa"
+        #     match_headers: ["Authorization"]
+        #   rules:
+        #     - host: "api.example.com"
+
+        # Replace mode with Google Cloud Secret Manager (Workload Identity / ADC):
+        # - source:
+        #     type: gcp_sm
+        #     secret: "projects/my-gcp-project/secrets/my-api-key/versions/latest"
+        #     credentials_provider:
+        #       type: workload_identity                # optional; ADC is the default
+        #     ttl: "15m"
+        #   replace:
+        #     proxy_value: "proxy-token-gcp-wi"
+        #     match_headers: ["Authorization"]
+        #   rules:
+        #     - host: "api.example.com"
+
         # Replace mode with 1Password (service account token auth). The token
         # is read from the OP_SERVICE_ACCOUNT_TOKEN env var. secret_ref uses
         # 1Password's secret reference syntax.
