@@ -227,7 +227,12 @@ func (g *GCPAuth) mintToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tok, err := ts.Token()
+	var tok *oauth2.Token
+	if cts, ok := ts.(contextTokenSource); ok {
+		tok, err = cts.TokenContext(ctx)
+	} else {
+		tok, err = ts.Token()
+	}
 	if err != nil {
 		return "", fmt.Errorf("minting GCP access token: %w", err)
 	}

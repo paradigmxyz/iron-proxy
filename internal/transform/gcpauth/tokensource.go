@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -152,13 +153,13 @@ func buildWorkloadIdentityWith(
 	}
 
 	if cfg.ImpersonateServiceAccount != "" {
-		ts := oauth2.ReuseTokenSource(nil, &impersonatedTokenSource{
+		ts := &impersonatedTokenSource{
 			source:      creds.TokenSource,
 			targetEmail: cfg.ImpersonateServiceAccount,
 			scopes:      append([]string(nil), scopes...),
 			endpoint:    strings.TrimRight(iamEndpoint, "/"),
 			httpClient:  httpClient,
-		})
+		}
 		return ts, cfg.ImpersonateServiceAccount, nil
 	}
 
@@ -166,25 +167,62 @@ func buildWorkloadIdentityWith(
 	return creds.TokenSource, principal, nil
 }
 
-// impersonatedTokenSource mints short-lived OAuth2 access tokens for
-// targetEmail by calling the GCP IAM Credentials generateAccessToken API
-// authenticated with source. Wrap in oauth2.ReuseTokenSource for caching and
-// concurrent reuse.
+// contextTokenSource is an optional extension to oauth2.TokenSource that
+// honors caller context cancellation during token minting.
+type contextTokenSource interface {
+	TokenContext(ctx context.Context) (*oauth2.Token, error)
+}
+
+// impersonatedTokenSource mints and caches short-lived OAuth2 access tokens
+// for targetEmail by calling the GCP IAM Credentials generateAccessToken API
+// authenticated with source. Safe for concurrent use.
 type impersonatedTokenSource struct {
 	source      oauth2.TokenSource
 	targetEmail string
 	scopes      []string
 	endpoint    string
 	httpClient  *http.Client
+
+	mu     sync.Mutex
+	cached *oauth2.Token
 }
 
 func (s *impersonatedTokenSource) Token() (*oauth2.Token, error) {
-	srcTok, err := s.source.Token()
+	return s.TokenContext(context.Background())
+}
+
+func (s *impersonatedTokenSource) TokenContext(ctx context.Context) (*oauth2.Token, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cached.Valid() {
+		return s.cached, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var (
+		srcTok *oauth2.Token
+		err    error
+	)
+	if cts, ok := s.source.(contextTokenSource); ok {
+		srcTok, err = cts.TokenContext(ctx)
+	} else {
+		srcTok, err = s.source.Token()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("minting source GCP access token for impersonation: %w", err)
 	}
 	if srcTok == nil || srcTok.AccessToken == "" {
 		return nil, fmt.Errorf("source GCP token source returned empty access token")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	payload, err := json.Marshal(struct {
@@ -197,10 +235,10 @@ func (s *impersonatedTokenSource) Token() (*oauth2.Token, error) {
 	}
 
 	reqURL := fmt.Sprintf("%s/v1/projects/-/serviceAccounts/%s:generateAccessToken", s.endpoint, url.PathEscape(s.targetEmail))
-	ctx, cancel := context.WithTimeout(context.Background(), impersonationHTTPTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, impersonationHTTPTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, reqURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("building IAM Credentials request for %q: %w", s.targetEmail, err)
 	}
@@ -247,11 +285,13 @@ func (s *impersonatedTokenSource) Token() (*oauth2.Token, error) {
 		return nil, fmt.Errorf("impersonating GCP service account %q: invalid expireTime in IAM Credentials response: %w", s.targetEmail, err)
 	}
 
-	return &oauth2.Token{
+	tok := &oauth2.Token{
 		AccessToken: respBody.AccessToken,
 		TokenType:   "Bearer",
 		Expiry:      expiry,
-	}, nil
+	}
+	s.cached = tok
+	return tok, nil
 }
 
 // googleErrorStatus extracts the canonical Google API error status code

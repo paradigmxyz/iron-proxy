@@ -1301,7 +1301,7 @@ config, must be one of `control_plane`, `tenant_token`, `1password`,
 `1password_connect`, `aws_sm`, or `aws_ssm`; the only credentials provider
 tenants may use is `workload_identity`. Any other type — `env`, `file`,
 `vault_kv`, judge providers, or a type added later — is dropped, as is any
-transform config with a GCP `keyfile_path`. For `oauth_token`, only the
+transform config with a GCP `keyfile_path` or `impersonate_service_account`. For `oauth_token`, only the
 offending token entries are dropped. Checks read exact keys, and kept entries
 are re-encoded from what was checked, so duplicate or case-variant keys cannot
 slip a different source past the check.

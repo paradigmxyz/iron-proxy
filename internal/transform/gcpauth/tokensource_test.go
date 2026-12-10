@@ -259,13 +259,13 @@ func TestImpersonatedTokenSource_RefreshesExpiredToken(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	ts := oauth2.ReuseTokenSource(nil, &impersonatedTokenSource{
+	ts := &impersonatedTokenSource{
 		source:      oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "src-tok"}),
 		targetEmail: "prowler@my-project.iam.gserviceaccount.com",
 		scopes:      []string{"https://www.googleapis.com/auth/cloud-platform"},
 		endpoint:    srv.URL,
 		httpClient:  srv.Client(),
-	})
+	}
 
 	tok1, err := ts.Token()
 	require.NoError(t, err)
@@ -386,13 +386,13 @@ func TestImpersonatedTokenSource_ConcurrentAccess(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	ts := oauth2.ReuseTokenSource(nil, &impersonatedTokenSource{
+	ts := &impersonatedTokenSource{
 		source:      oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "src-tok"}),
 		targetEmail: "prowler@my-project.iam.gserviceaccount.com",
 		scopes:      []string{"https://www.googleapis.com/auth/cloud-platform"},
 		endpoint:    srv.URL,
 		httpClient:  srv.Client(),
-	})
+	}
 
 	const workers = 20
 	var wg sync.WaitGroup
@@ -401,7 +401,7 @@ func TestImpersonatedTokenSource_ConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tok, err := ts.Token()
+			tok, err := ts.TokenContext(context.Background())
 			if err != nil {
 				errs <- err
 				return
@@ -417,6 +417,82 @@ func TestImpersonatedTokenSource_ConcurrentAccess(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, int64(1), calls.Load())
+}
+
+func TestImpersonatedTokenSource_RespectsContextCancellation(t *testing.T) {
+	t.Run("pre-canceled context skips source and HTTP call", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		ts := &impersonatedTokenSource{
+			source:      errTokenSource{err: errors.New("source must not be called")},
+			targetEmail: "prowler@my-project.iam.gserviceaccount.com",
+			scopes:      []string{iamCredentialsScope},
+			endpoint:    srv.URL,
+			httpClient:  srv.Client(),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := ts.TokenContext(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int64(0), calls.Load())
+	})
+
+	t.Run("in-flight IAM call aborts on context cancel and subsequent call succeeds", func(t *testing.T) {
+		inFlight := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				inFlight <- struct{}{}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"accessToken": "recovered-token",
+				"expireTime":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		ts := &impersonatedTokenSource{
+			source:      oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "src-tok"}),
+			targetEmail: "prowler@my-project.iam.gserviceaccount.com",
+			scopes:      []string{iamCredentialsScope},
+			endpoint:    srv.URL,
+			httpClient:  srv.Client(),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := ts.TokenContext(ctx)
+			done <- err
+		}()
+
+		<-inFlight
+		cancel()
+
+		err := <-done
+		require.ErrorIs(t, err, context.Canceled)
+
+		tok, err := ts.TokenContext(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "recovered-token", tok.AccessToken)
+	})
 }
 
 func TestBuildWorkloadIdentity_ImpersonationUsesOutboundDialer(t *testing.T) {
