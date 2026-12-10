@@ -3,13 +3,16 @@ package secrets
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -37,6 +40,37 @@ var (
 	gcpSecretIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	gcpVersionRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	gcpLocationRe = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
+
+	gcpKnownStatuses = map[string]bool{
+		"CANCELLED":           true,
+		"UNKNOWN":             true,
+		"INVALID_ARGUMENT":    true,
+		"DEADLINE_EXCEEDED":   true,
+		"NOT_FOUND":           true,
+		"ALREADY_EXISTS":      true,
+		"PERMISSION_DENIED":   true,
+		"UNAUTHENTICATED":     true,
+		"RESOURCE_EXHAUSTED":  true,
+		"FAILED_PRECONDITION": true,
+		"ABORTED":             true,
+		"OUT_OF_RANGE":        true,
+		"UNIMPLEMENTED":       true,
+		"INTERNAL":            true,
+		"UNAVAILABLE":         true,
+		"DATA_LOSS":           true,
+	}
+
+	oauthKnownErrorCodes = map[string]bool{
+		"invalid_request":         true,
+		"invalid_client":          true,
+		"invalid_grant":           true,
+		"unauthorized_client":     true,
+		"unsupported_grant_type":  true,
+		"invalid_scope":           true,
+		"access_denied":           true,
+		"server_error":            true,
+		"temporarily_unavailable": true,
+	}
 )
 
 // gcpSMBuilder reads secrets from Google Cloud Secret Manager via its REST API.
@@ -45,11 +79,12 @@ var (
 // Default Credentials (explicit credentials_provider: workload_identity or
 // default when no credential option is configured).
 type gcpSMBuilder struct {
-	logger             *slog.Logger
-	readFile           func(string) ([]byte, error)
-	buildSource        func(yaml.Node) (secretSource, error)
-	defaultCredentials func(ctx context.Context, scopes ...string) (*google.Credentials, error)
-	endpointFor        func(location string) string
+	logger              *slog.Logger
+	readFile            func(string) ([]byte, error)
+	buildSource         func(yaml.Node) (secretSource, error)
+	defaultCredentials  func(ctx context.Context, scopes ...string) (*google.Credentials, error)
+	endpointFor         func(location string) string
+	allowCustomTokenURL bool
 
 	mu           sync.Mutex
 	httpClient   *http.Client
@@ -144,7 +179,7 @@ func (r *gcpSMBuilder) buildTokenSourceLoader(cfg gcpSMConfig) (func(context.Con
 				if err != nil {
 					return nil, fmt.Errorf("reading GCP service account keyfile %q: %w", path, err)
 				}
-				return tokenSourceFromGCPKeyfile(data)
+				return r.tokenSourceFromKeyfile(data)
 			})
 		}, nil
 	case hasNested:
@@ -153,24 +188,27 @@ func (r *gcpSMBuilder) buildTokenSourceLoader(cfg gcpSMConfig) (func(context.Con
 			return nil, fmt.Errorf("building keyfile source: %w", err)
 		}
 		var (
-			mu sync.Mutex
-			ts oauth2.TokenSource
+			mu      sync.Mutex
+			ts      oauth2.TokenSource
+			keyHash [32]byte
 		)
 		return func(ctx context.Context) (oauth2.TokenSource, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if ts != nil {
-				return ts, nil
-			}
 			val, err := nested.Get(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("loading GCP service account keyfile from %q: %w", nested.Name(), err)
 			}
-			loaded, err := tokenSourceFromGCPKeyfile([]byte(val))
+			hash := sha256.Sum256([]byte(val))
+			mu.Lock()
+			defer mu.Unlock()
+			if ts != nil && hash == keyHash {
+				return ts, nil
+			}
+			loaded, err := r.tokenSourceFromKeyfile([]byte(val))
 			if err != nil {
 				return nil, err
 			}
 			ts = loaded
+			keyHash = hash
 			return ts, nil
 		}, nil
 	default:
@@ -233,7 +271,7 @@ func (r *gcpSMBuilder) fetchSecret(
 	}
 	tok, err := ts.Token()
 	if err != nil {
-		return "", fmt.Errorf("minting GCP access token for %q: %w", resourceName, err)
+		return "", fmt.Errorf("minting GCP access token for %q: %s", resourceName, sanitizeOAuthTokenError(err))
 	}
 	if tok.AccessToken == "" {
 		return "", fmt.Errorf("GCP token source returned empty access token for %q", resourceName)
@@ -299,12 +337,55 @@ func (r *gcpSMBuilder) fetchSecret(
 	return string(decoded), nil
 }
 
-func tokenSourceFromGCPKeyfile(keyJSON []byte) (oauth2.TokenSource, error) {
+func (r *gcpSMBuilder) tokenSourceFromKeyfile(keyJSON []byte) (oauth2.TokenSource, error) {
 	cfg, err := google.JWTConfigFromJSON(keyJSON, gcpSMScope)
 	if err != nil {
 		return nil, fmt.Errorf("parsing GCP service account keyfile: %w", err)
 	}
+	if !r.allowCustomTokenURL {
+		if err := validateGCPTokenURL(cfg.TokenURL); err != nil {
+			return nil, err
+		}
+	}
 	return cfg.TokenSource(gcpOutboundOAuthContext()), nil
+}
+
+func validateGCPTokenURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid GCP service account token_uri: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("GCP service account token_uri must use https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "oauth2.googleapis.com" && host != "accounts.google.com" {
+		return fmt.Errorf("GCP service account token_uri host %q is not an allowed Google token endpoint", host)
+	}
+	if u.Port() != "" && u.Port() != "443" {
+		return fmt.Errorf("GCP service account token_uri must use default HTTPS port")
+	}
+	return nil
+}
+
+// sanitizeOAuthTokenError strips raw response bodies from oauth2.RetrieveError
+// so backend-provided text cannot leak into logs or error strings.
+func sanitizeOAuthTokenError(err error) string {
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		switch {
+		case oauthKnownErrorCodes[re.ErrorCode]:
+			return re.ErrorCode
+		case re.Response != nil:
+			return fmt.Sprintf("token endpoint returned HTTP %d", re.Response.StatusCode)
+		default:
+			return "token endpoint error"
+		}
+	}
+	return err.Error()
 }
 
 // gcpOutboundOAuthContext returns a long-lived background context carrying an
@@ -411,18 +492,11 @@ func parseGCPSMAPIError(resourceName string, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxGCPSMErrorResponseBytes)) // best-effort diagnostic body on HTTP error
 	var apiErr struct {
 		Error struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
+			Status string `json:"status"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(body, &apiErr); err == nil && (apiErr.Error.Status != "" || apiErr.Error.Message != "") {
-		if apiErr.Error.Status != "" && apiErr.Error.Message != "" {
-			return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d (%s): %s", resourceName, resp.StatusCode, apiErr.Error.Status, apiErr.Error.Message)
-		}
-		if apiErr.Error.Status != "" {
-			return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d (%s)", resourceName, resp.StatusCode, apiErr.Error.Status)
-		}
-		return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d: %s", resourceName, resp.StatusCode, apiErr.Error.Message)
+	if err := json.Unmarshal(body, &apiErr); err == nil && gcpKnownStatuses[apiErr.Error.Status] {
+		return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d (%s)", resourceName, resp.StatusCode, apiErr.Error.Status)
 	}
 	return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d", resourceName, resp.StatusCode)
 }

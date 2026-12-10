@@ -385,6 +385,7 @@ func TestGCPSMBuilder_ServiceAccountKeyfilePath(t *testing.T) {
 
 	var readCalls atomic.Int64
 	b := newGCPSMBuilder(nil)
+	b.allowCustomTokenURL = true
 	b.readFile = func(path string) ([]byte, error) {
 		require.Equal(t, "/etc/iron-proxy/sa.json", path)
 		readCalls.Add(1)
@@ -441,6 +442,7 @@ func TestGCPSMBuilder_ServiceAccountNestedKeyfile(t *testing.T) {
 	t.Setenv("TEST_GCP_SM_SA_JSON", string(saJSON))
 
 	b := newGCPSMBuilder(nil)
+	b.allowCustomTokenURL = true
 	b.endpointFor = func(string) string { return smSrv.URL }
 
 	src, err := b.Build(mustYAMLNode(t, `
@@ -681,16 +683,34 @@ func TestGCPSMBuilder_FetchErrorsAndSecretConfinement(t *testing.T) {
 		wantErr     string
 	}{
 		{
-			name:       "API 403 with google error envelope",
+			name:       "API 403 with google error envelope strips message",
 			statusCode: http.StatusForbidden,
-			body:       `{"error":{"code":403,"message":"Permission denied on secret","status":"PERMISSION_DENIED"}}`,
-			wantErr:    "HTTP 403 (PERMISSION_DENIED): Permission denied on secret",
+			body:       `{"error":{"code":403,"message":"Permission denied: ` + canarySecret + `","status":"PERMISSION_DENIED"}}`,
+			wantErr:    "HTTP 403 (PERMISSION_DENIED)",
 		},
 		{
-			name:       "API 404 with google error envelope",
+			name:       "API 404 with google error envelope strips message",
 			statusCode: http.StatusNotFound,
-			body:       `{"error":{"code":404,"message":"Secret not found","status":"NOT_FOUND"}}`,
-			wantErr:    "HTTP 404 (NOT_FOUND): Secret not found",
+			body:       `{"error":{"code":404,"message":"Not found: ` + canarySecret + `","status":"NOT_FOUND"}}`,
+			wantErr:    "HTTP 404 (NOT_FOUND)",
+		},
+		{
+			name:       "API error with arbitrary status string is sanitized",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":{"code":400,"status":"` + canarySecret + `"}}`,
+			wantErr:    "HTTP 400",
+		},
+		{
+			name:        "OAuth RetrieveError body is stripped",
+			statusCode:  http.StatusOK,
+			tokenSource: errTokenSource{err: &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(`{"error":"invalid_grant","detail":"` + canarySecret + `"}`), ErrorCode: "invalid_grant"}},
+			wantErr:     "invalid_grant",
+		},
+		{
+			name:        "OAuth RetrieveError without ErrorCode uses HTTP status",
+			statusCode:  http.StatusOK,
+			tokenSource: errTokenSource{err: &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadGateway}, Body: []byte(canarySecret)}},
+			wantErr:     "token endpoint returned HTTP 502",
 		},
 		{
 			name:       "API 500 with plain text body",
@@ -846,6 +866,7 @@ func TestGCPSMBuilder_UsesOutboundDialer(t *testing.T) {
 	t.Cleanup(func() { transform.SetOutboundDialer(nil) })
 
 	b := newGCPSMBuilder(nil)
+	b.allowCustomTokenURL = true
 	b.readFile = func(string) ([]byte, error) { return saJSON, nil }
 	b.endpointFor = func(string) string { return smSrv.URL }
 
@@ -877,4 +898,150 @@ func TestRestrictTenantSources_DropsGCPSM(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, `[]`, string(got))
 	require.Equal(t, []string{`secrets[0].source uses disallowed source type "gcp_sm"`}, reasons)
+}
+
+type errTokenSource struct {
+	err error
+}
+
+func (e errTokenSource) Token() (*oauth2.Token, error) {
+	return nil, e.err
+}
+
+type rotatingSource struct {
+	mu  sync.Mutex
+	val string
+}
+
+func (s *rotatingSource) Name() string { return "rotating-keyfile" }
+
+func (s *rotatingSource) Get(context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.val, nil
+}
+
+func (s *rotatingSource) set(v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.val = v
+}
+
+func TestValidateGCPTokenURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{name: "empty uses library default", raw: ""},
+		{name: "oauth2.googleapis.com", raw: "https://oauth2.googleapis.com/token"},
+		{name: "accounts.google.com", raw: "https://accounts.google.com/o/oauth2/token"},
+		{name: "explicit 443 port", raw: "https://oauth2.googleapis.com:443/token"},
+		{name: "rejects http scheme", raw: "http://oauth2.googleapis.com/token", wantErr: "must use https"},
+		{name: "rejects arbitrary host", raw: "https://evil.example/token", wantErr: "not an allowed Google token endpoint"},
+		{name: "rejects non-443 port", raw: "https://oauth2.googleapis.com:8443/token", wantErr: "default HTTPS port"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateGCPTokenURL(tc.raw)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestGCPSMBuilder_RejectsCustomTokenURIByDefault(t *testing.T) {
+	tokenSrv, calls := startFakeTokenServer(t, "should-not-mint")
+	saJSON := generateTestServiceAccountJSON(t, tokenSrv.URL)
+
+	b := newGCPSMBuilder(nil)
+	b.readFile = func(string) ([]byte, error) { return saJSON, nil }
+
+	src, err := b.Build(mustYAMLNode(t, `
+type: gcp_sm
+project: my-proj
+secret: api-key
+keyfile_path: /etc/iron-proxy/sa.json
+`))
+	require.NoError(t, err)
+
+	_, err = src.Get(context.Background())
+	require.Error(t, err)
+	require.ErrorContains(t, err, "must use https")
+	require.Equal(t, int64(0), calls.Load(), "custom token_uri must be rejected before dialing")
+}
+
+func TestGCPSMBuilder_NestedKeyfileRotation(t *testing.T) {
+	tokenSrv1, calls1 := startFakeTokenServer(t, "token-v1")
+	tokenSrv2, calls2 := startFakeTokenServer(t, "token-v2")
+	saJSON1 := generateTestServiceAccountJSON(t, tokenSrv1.URL)
+	saJSON2 := generateTestServiceAccountJSON(t, tokenSrv2.URL)
+
+	var (
+		mu       sync.Mutex
+		gotAuths []string
+	)
+	smSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuths = append(gotAuths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(encodeGCPSMPayload("secret-val"))
+	}))
+	defer smSrv.Close()
+
+	nested := &rotatingSource{val: string(saJSON1)}
+
+	b := newGCPSMBuilder(nil)
+	b.allowCustomTokenURL = true
+	b.buildSource = func(yaml.Node) (secretSource, error) { return nested, nil }
+	b.endpointFor = func(string) string { return smSrv.URL }
+
+	src, err := b.Build(mustYAMLNode(t, `
+type: gcp_sm
+project: my-proj
+secret: rotating-sa-secret
+ttl: 1m
+keyfile:
+  type: env
+  var: IGNORED_BY_STUB
+`))
+	require.NoError(t, err)
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cv := src.(*cachedValue)
+	cv.now = func() time.Time { return now }
+
+	// First fetch uses saJSON1.
+	val, err := src.Get(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "secret-val", val)
+	require.Equal(t, int64(1), calls1.Load())
+	require.Equal(t, int64(0), calls2.Load())
+
+	// Expire TTL without rotating keyfile -> reuses token source 1.
+	now = now.Add(2 * time.Minute)
+	val, err = src.Get(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "secret-val", val)
+	require.Equal(t, int64(1), calls1.Load())
+	require.Equal(t, int64(0), calls2.Load())
+
+	// Rotate nested keyfile and expire TTL -> switches to token source 2.
+	nested.set(string(saJSON2))
+	now = now.Add(2 * time.Minute)
+	val, err = src.Get(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "secret-val", val)
+	require.Equal(t, int64(1), calls1.Load())
+	require.Equal(t, int64(1), calls2.Load())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"Bearer token-v1", "Bearer token-v1", "Bearer token-v2"}, gotAuths)
 }
