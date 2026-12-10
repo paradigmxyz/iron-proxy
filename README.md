@@ -540,6 +540,18 @@ Secret sources:
   `region`, `with_decryption`, `ttl`, and `failure_ttl` are supported.
   `with_decryption` defaults to `true`, which is the expected setting for
   `SecureString` parameters.
+- **`gcp_sm`:** reads a secret version from Google Cloud Secret Manager. Specify
+  either a full resource name in `secret` (such as
+  `projects/my-project/secrets/my-secret/versions/latest`,
+  `projects/my-project/secrets/my-secret`, or a regional resource name
+  `projects/my-project/locations/us-central1/secrets/my-secret/versions/latest`)
+  or `project` + `secret` (with optional `location` for regional secrets and
+  optional `version`, defaulting to `latest`). Authenticate using a service
+  account JSON keyfile (`keyfile_path` or a nested `keyfile` secret source) or
+  Workload Identity / Application Default Credentials
+  (`credentials_provider: { type: workload_identity }`, which is also the
+  default when no credential option is set). Optional `ttl` and `failure_ttl`
+  are supported.
 - **`vault_kv`:** reads the secret map at `path` from the Vault KV engine mounted
   at `mount`. `kv_version` may be `1` or `2` and defaults to `2`. The map is
   returned as JSON; set `json_key` to select one top-level string field. The
