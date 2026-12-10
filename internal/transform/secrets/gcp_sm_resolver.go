@@ -27,11 +27,10 @@ import (
 )
 
 const (
-	gcpSMScope                 = "https://www.googleapis.com/auth/cloud-platform"
-	gcpSMGlobalEndpoint        = "https://secretmanager.googleapis.com"
-	gcpProviderWorkloadID      = "workload_identity"
-	maxGCPSMResponseBytes      = 2 << 20 // 2 MiB (GCP Secret Manager max secret size is 64 KiB)
-	maxGCPSMErrorResponseBytes = 4 << 10 // 4 KiB
+	gcpSMScope            = "https://www.googleapis.com/auth/cloud-platform"
+	gcpSMGlobalEndpoint   = "https://secretmanager.googleapis.com"
+	gcpProviderWorkloadID = "workload_identity"
+	maxGCPSMResponseBytes = 2 << 20 // 2 MiB (GCP Secret Manager max secret size is 64 KiB)
 )
 
 var (
@@ -40,37 +39,6 @@ var (
 	gcpSecretIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	gcpVersionRe  = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	gcpLocationRe = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
-
-	gcpKnownStatuses = map[string]bool{
-		"CANCELLED":           true,
-		"UNKNOWN":             true,
-		"INVALID_ARGUMENT":    true,
-		"DEADLINE_EXCEEDED":   true,
-		"NOT_FOUND":           true,
-		"ALREADY_EXISTS":      true,
-		"PERMISSION_DENIED":   true,
-		"UNAUTHENTICATED":     true,
-		"RESOURCE_EXHAUSTED":  true,
-		"FAILED_PRECONDITION": true,
-		"ABORTED":             true,
-		"OUT_OF_RANGE":        true,
-		"UNIMPLEMENTED":       true,
-		"INTERNAL":            true,
-		"UNAVAILABLE":         true,
-		"DATA_LOSS":           true,
-	}
-
-	oauthKnownErrorCodes = map[string]bool{
-		"invalid_request":         true,
-		"invalid_client":          true,
-		"invalid_grant":           true,
-		"unauthorized_client":     true,
-		"unsupported_grant_type":  true,
-		"invalid_scope":           true,
-		"access_denied":           true,
-		"server_error":            true,
-		"temporarily_unavailable": true,
-	}
 )
 
 // gcpSMBuilder reads secrets from Google Cloud Secret Manager via its REST API.
@@ -291,7 +259,7 @@ func (r *gcpSMBuilder) fetchSecret(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", parseGCPSMAPIError(resourceName, resp)
+		return "", fmt.Errorf("fetching GCP secret %q: API returned HTTP %d", resourceName, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGCPSMResponseBytes+1))
@@ -376,14 +344,10 @@ func validateGCPTokenURL(raw string) error {
 func sanitizeOAuthTokenError(err error) string {
 	var re *oauth2.RetrieveError
 	if errors.As(err, &re) {
-		switch {
-		case oauthKnownErrorCodes[re.ErrorCode]:
-			return re.ErrorCode
-		case re.Response != nil:
+		if re.Response != nil {
 			return fmt.Sprintf("token endpoint returned HTTP %d", re.Response.StatusCode)
-		default:
-			return "token endpoint error"
 		}
+		return "token endpoint error"
 	}
 	return err.Error()
 }
@@ -486,17 +450,4 @@ func parseCRC32C(raw json.RawMessage) (int64, bool, error) {
 	}
 	v, err := strconv.ParseInt(string(trimmed), 10, 64)
 	return v, true, err
-}
-
-func parseGCPSMAPIError(resourceName string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxGCPSMErrorResponseBytes)) // best-effort diagnostic body on HTTP error
-	var apiErr struct {
-		Error struct {
-			Status string `json:"status"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(body, &apiErr); err == nil && gcpKnownStatuses[apiErr.Error.Status] {
-		return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d (%s)", resourceName, resp.StatusCode, apiErr.Error.Status)
-	}
-	return fmt.Errorf("fetching GCP secret %q: API returned HTTP %d", resourceName, resp.StatusCode)
 }

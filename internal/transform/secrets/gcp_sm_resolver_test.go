@@ -683,34 +683,22 @@ func TestGCPSMBuilder_FetchErrorsAndSecretConfinement(t *testing.T) {
 		wantErr     string
 	}{
 		{
-			name:       "API 403 with google error envelope strips message",
+			name:       "API 403 does not leak response body",
 			statusCode: http.StatusForbidden,
 			body:       `{"error":{"code":403,"message":"Permission denied: ` + canarySecret + `","status":"PERMISSION_DENIED"}}`,
-			wantErr:    "HTTP 403 (PERMISSION_DENIED)",
+			wantErr:    "HTTP 403",
 		},
 		{
-			name:       "API 404 with google error envelope strips message",
+			name:       "API 404 does not leak response body",
 			statusCode: http.StatusNotFound,
 			body:       `{"error":{"code":404,"message":"Not found: ` + canarySecret + `","status":"NOT_FOUND"}}`,
-			wantErr:    "HTTP 404 (NOT_FOUND)",
-		},
-		{
-			name:       "API error with arbitrary status string is sanitized",
-			statusCode: http.StatusBadRequest,
-			body:       `{"error":{"code":400,"status":"` + canarySecret + `"}}`,
-			wantErr:    "HTTP 400",
+			wantErr:    "HTTP 404",
 		},
 		{
 			name:        "OAuth RetrieveError body is stripped",
 			statusCode:  http.StatusOK,
 			tokenSource: errTokenSource{err: &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(`{"error":"invalid_grant","detail":"` + canarySecret + `"}`), ErrorCode: "invalid_grant"}},
-			wantErr:     "invalid_grant",
-		},
-		{
-			name:        "OAuth RetrieveError without ErrorCode uses HTTP status",
-			statusCode:  http.StatusOK,
-			tokenSource: errTokenSource{err: &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadGateway}, Body: []byte(canarySecret)}},
-			wantErr:     "token endpoint returned HTTP 502",
+			wantErr:     "token endpoint returned HTTP 400",
 		},
 		{
 			name:       "API 500 with plain text body",
