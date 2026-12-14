@@ -27,6 +27,40 @@ type sseEvent struct {
 	other [][]byte
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// stripLeadingBOM discards a single leading UTF-8 BOM (U+FEFF) from r if
+// present, per the WHATWG EventSource decode step.
+func stripLeadingBOM(r *bufio.Reader) {
+	peek, err := r.Peek(len(utf8BOM))
+	if err == nil && bytes.Equal(peek, utf8BOM) {
+		_, _ = r.Discard(len(utf8BOM)) // bytes were just peeked successfully
+	}
+}
+
+// readSSELine reads a single line terminated by CRLF, LF, or bare CR per the
+// WHATWG SSE grammar. Returns the raw line bytes (including its terminator).
+func readSSELine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return line, err
+		}
+		line = append(line, b)
+		if b == '\n' {
+			return line, nil
+		}
+		if b == '\r' {
+			if next, peekErr := r.Peek(1); peekErr == nil && next[0] == '\n' {
+				_, _ = r.ReadByte() // consume the peeked '\n'
+				line = append(line, '\n')
+			}
+			return line, nil
+		}
+	}
+}
+
 // readSSEEvent reads a single SSE event terminated by a blank line from r.
 // Returns io.EOF when no more events are available. Lines that are not in
 // "key:value" form (e.g. malformed) are preserved under other.
@@ -35,7 +69,7 @@ func readSSEEvent(r *bufio.Reader) (*sseEvent, error) {
 	ev := &sseEvent{}
 	gotAny := false
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := readSSELine(r)
 		if len(line) > 0 {
 			gotAny = true
 			raw.Write(line)
@@ -88,10 +122,8 @@ func (e *sseEvent) dataPayload() []byte {
 func (e *sseEvent) rewriteData(payload []byte) []byte {
 	var buf bytes.Buffer
 	for _, ln := range e.other {
-		buf.Write(ln)
-		if !bytes.HasSuffix(ln, []byte{'\n'}) {
-			buf.WriteByte('\n')
-		}
+		buf.Write(stripCRLF(ln))
+		buf.WriteByte('\n')
 	}
 	if len(payload) > 0 {
 		for _, ln := range bytes.Split(payload, []byte{'\n'}) {

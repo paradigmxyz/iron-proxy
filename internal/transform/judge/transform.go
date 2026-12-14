@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -266,7 +267,17 @@ func readCappedBody(req *http.Request) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if len(data) > MaxBodyBytes {
-		return data[:MaxBodyBytes], true, nil
+		data = data[:MaxBodyBytes]
+		// The byte-boundary cut may split a multi-byte UTF-8 rune, which would
+		// cause buildEnvelope to omit the entire body as non-UTF-8. Drop up to
+		// UTFMax-1 trailing bytes to land on a rune boundary.
+		for i := 0; i < utf8.UTFMax-1 && len(data) > 0; i++ {
+			if r, size := utf8.DecodeLastRune(data); r != utf8.RuneError || size > 1 {
+				break
+			}
+			data = data[:len(data)-1]
+		}
+		return data, true, nil
 	}
 	return data, false, nil
 }

@@ -223,6 +223,10 @@ func classifyRoutineDefinition(root *pg_query.Node, stmt *pg_query.CreateFunctio
 		return m
 	}
 	if strings.EqualFold(language, "plpgsql") {
+		if _, hasBody := routineStringOption(stmt.GetOptions(), "as"); !hasBody {
+			m.kind = OpUninspectableRoutine
+			return m
+		}
 		return mergeMutations(m, classifyPLpgSQL(statementSQL))
 	}
 	if !strings.EqualFold(language, "sql") {
@@ -250,7 +254,12 @@ func classifyRoutineDefinition(root *pg_query.Node, stmt *pg_query.CreateFunctio
 // classifyPLpgSQL parses a PL/pgSQL definition, recursively classifies every
 // static SQL statement and expression, and rejects dynamic execution. Dynamic
 // SQL cannot be resolved at Parse time, even when its current text is a literal.
-func classifyPLpgSQL(statementSQL string) mutations {
+func classifyPLpgSQL(statementSQL string) (m mutations) {
+	defer func() {
+		if recover() != nil {
+			m = mutations{kind: OpUninspectableRoutine}
+		}
+	}()
 	parsed, err := pgparse.ParsePlPgSqlToJSON(statementSQL)
 	if err != nil {
 		return mutations{kind: OpUninspectableRoutine}
@@ -259,7 +268,7 @@ func classifyPLpgSQL(statementSQL string) mutations {
 	if err := json.Unmarshal([]byte(parsed), &tree); err != nil {
 		return mutations{kind: OpUninspectableRoutine}
 	}
-	m := mutations{kind: OpOther}
+	m = mutations{kind: OpOther}
 	if !scanPLpgSQL(tree, &m) {
 		m.kind = OpUninspectableRoutine
 	}

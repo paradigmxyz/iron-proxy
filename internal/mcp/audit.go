@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"sync"
 )
@@ -143,7 +144,9 @@ func canonicalIDKey(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
 		// Fall back to raw bytes when the id is not valid JSON; the worst
 		// case is a missed correlation, which means we conservatively pass
 		// the response through unfiltered.
@@ -151,6 +154,9 @@ func canonicalIDKey(raw json.RawMessage) (string, bool) {
 	}
 	if v == nil {
 		return "", false
+	}
+	if n, ok := v.(json.Number); ok {
+		return n.String(), true
 	}
 	out, err := json.Marshal(v)
 	if err != nil {

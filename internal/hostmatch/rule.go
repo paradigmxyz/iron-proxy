@@ -2,16 +2,19 @@ package hostmatch
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
-// RuleConfig is the YAML-decoded form of a host/method/path matching rule.
+// RuleConfig is the YAML-decoded form of a host/method/path/port matching rule.
 type RuleConfig struct {
 	Host    string   `yaml:"host,omitempty"`
 	CIDR    string   `yaml:"cidr,omitempty"`
 	Methods []string `yaml:"methods,omitempty"`
 	Paths   []string `yaml:"paths,omitempty"`
+	Ports   []int    `yaml:"ports,omitempty"`
 	// RequireTLS limits the rule to requests that arrived inside TLS (a
 	// MITM'd or direct HTTPS request). A plain-HTTP request never matches.
 	// Set it on rules that inject a credential, so the credential is never
@@ -26,16 +29,39 @@ type Rule struct {
 	Matcher    *Matcher
 	Methods    map[string]bool // nil = all methods
 	Paths      []string        // nil = all paths
+	Ports      map[int]bool    // nil = all ports
 	RequireTLS bool            // true = plain-HTTP requests never match
 }
 
 // MatchesRequest returns true if req matches this rule, including the
-// require_tls condition.
+// require_tls and port conditions.
 func (r *Rule) MatchesRequest(req *http.Request) bool {
 	if r.RequireTLS && req.TLS == nil {
 		return false
 	}
+	if r.Ports != nil {
+		port, ok := requestPort(req)
+		if !ok || !r.Ports[port] {
+			return false
+		}
+	}
 	return r.matches(StripPort(req.Host), req.Method, req.URL.Path)
+}
+
+// requestPort extracts the effective destination port from req.Host, falling
+// back to 443 for TLS requests and 80 for plain HTTP when no port is present.
+func requestPort(req *http.Request) (int, bool) {
+	if _, portStr, err := net.SplitHostPort(req.Host); err == nil {
+		p, convErr := strconv.Atoi(portStr)
+		if convErr != nil || p < 1 || p > 65535 {
+			return 0, false
+		}
+		return p, true
+	}
+	if req.TLS != nil {
+		return 443, true
+	}
+	return 80, true
 }
 
 // matches returns true if host, method and path match this rule. It does not
@@ -112,6 +138,15 @@ func compileRules(configs []RuleConfig, prefix string) ([]Rule, error) {
 		}
 		if len(rc.Paths) > 0 {
 			r.Paths = rc.Paths
+		}
+		if len(rc.Ports) > 0 {
+			r.Ports = make(map[int]bool, len(rc.Ports))
+			for _, port := range rc.Ports {
+				if port < 1 || port > 65535 {
+					return nil, fmt.Errorf("%s: rules[%d]: port %d must be between 1 and 65535", prefix, i, port)
+				}
+				r.Ports[port] = true
+			}
 		}
 
 		rules = append(rules, r)

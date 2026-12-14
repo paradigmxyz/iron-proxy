@@ -289,8 +289,35 @@ func (p *Proxy) beginPipelineRun(result *transform.PipelineResult, tnt *transfor
 	result.StartedAt = time.Now()
 	return pl, func() {
 		result.Duration = time.Since(result.StartedAt)
+		result.Err = sanitizeURLError(result.Err)
 		pl.EmitAudit(result)
 	}
+}
+
+// sanitizeURLError strips the URL from *url.Error so post-swap secrets in the
+// request query or path never reach audit logs or OTLP records.
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return fmt.Errorf("%s: %w", uerr.Op, uerr.Err)
+	}
+	return err
+}
+
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func (p *Proxy) isReady() bool {
@@ -331,6 +358,11 @@ func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
 	// names a different authority.
 	if r.URL.Opaque != "" {
 		return "unsupported_request_target", "unsupported request target"
+	}
+	if _, port, err := net.SplitHostPort(r.Host); err == nil {
+		if !isValidPort(port) {
+			return "invalid_port", "invalid port in Host header"
+		}
 	}
 	hostOnly := hostmatch.StripPort(r.Host)
 	if !hostmatch.IsCanonicalHost(hostOnly) {
@@ -565,6 +597,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	sanitizeUpstreamHeaders(upstreamReq.Header)
+	// Strip client Accept-Encoding on MCP-matched requests so Go's
+	// http.Transport negotiates and decompresses gzip transparently instead
+	// of handing compressed bytes to the MCP response filter.
+	if mcpServer != nil {
+		upstreamReq.Header.Del("Accept-Encoding")
+	}
 	// If a transform buffered the request body, set ContentLength so the
 	// upstream receives a Content-Length header instead of chunked encoding.
 	// Otherwise, preserve the original Content-Length from the client.

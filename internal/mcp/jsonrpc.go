@@ -66,15 +66,43 @@ func decodeJSONRPC(body []byte) ([]rpcMessage, bool, error) {
 	return []rpcMessage{single}, false, nil
 }
 
+// knownMessageKeys and knownParamsKeys map folded key names to their canonical
+// JSON-RPC / MCP spellings. encoding/json matches struct fields
+// case-insensitively, whereas most JSON-RPC servers match case-sensitively;
+// rejecting non-canonical spellings prevents the proxy and upstream from
+// reading different fields (e.g. "ARGUMENTS" satisfying policy while the
+// upstream sees missing "arguments").
+var (
+	knownMessageKeys = map[string]string{
+		"JSONRPC": "jsonrpc",
+		"ID":      "id",
+		"METHOD":  "method",
+		"PARAMS":  "params",
+		"RESULT":  "result",
+		"ERROR":   "error",
+	}
+	knownParamsKeys = map[string]string{
+		"NAME":      "name",
+		"ARGUMENTS": "arguments",
+	}
+)
+
 // checkObjectKeys rejects JSON containing an object, at any depth, with two
-// keys that encoding/json would map to the same struct field. encoding/json
-// matches keys case-insensitively and keeps the last match, while most other
-// parsers treat keys case-sensitively, so such bodies can be read one way by
-// the policy and another way by the upstream.
+// keys that encoding/json would map to the same struct field, or a single
+// non-canonical spelling of a known JSON-RPC / tools/call field name.
 func checkObjectKeys(data []byte) error {
+	type frameKind int
+	const (
+		frameOther frameKind = iota
+		frameBatch
+		frameMessage
+		frameParams
+	)
 	type frame struct {
+		kind      frameKind
 		keys      map[string]struct{} // nil for arrays
 		expectKey bool
+		lastKey   string
 	}
 	var stack []*frame
 	valueDone := func() {
@@ -106,15 +134,41 @@ func checkObjectKeys(data []byte) error {
 			if _, dup := top.keys[folded]; dup {
 				return fmt.Errorf("duplicate object key %q", key)
 			}
+			switch top.kind {
+			case frameMessage:
+				if want, known := knownMessageKeys[folded]; known && key != want {
+					return fmt.Errorf("non-canonical object key %q", key)
+				}
+			case frameParams:
+				if want, known := knownParamsKeys[folded]; known && key != want {
+					return fmt.Errorf("non-canonical object key %q", key)
+				}
+			}
 			top.keys[folded] = struct{}{}
+			top.lastKey = key
 			top.expectKey = false
 			continue
 		}
 		switch tok {
 		case json.Delim('{'):
-			stack = append(stack, &frame{keys: map[string]struct{}{}, expectKey: true})
+			kind := frameOther
+			if len(stack) == 0 {
+				kind = frameMessage
+			} else {
+				parent := stack[len(stack)-1]
+				if parent.kind == frameBatch {
+					kind = frameMessage
+				} else if parent.kind == frameMessage && parent.lastKey == "params" {
+					kind = frameParams
+				}
+			}
+			stack = append(stack, &frame{kind: kind, keys: map[string]struct{}{}, expectKey: true})
 		case json.Delim('['):
-			stack = append(stack, &frame{})
+			kind := frameOther
+			if len(stack) == 0 {
+				kind = frameBatch
+			}
+			stack = append(stack, &frame{kind: kind})
 		case json.Delim(']'):
 			stack = stack[:len(stack)-1]
 			valueDone()
