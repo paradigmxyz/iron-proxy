@@ -78,6 +78,7 @@ func TestClassify(t *testing.T) {
 		{name: "query_to_xml dynamic SQL", sql: "SELECT query_to_xml($1, true, false, '')", want: OpOpaqueSQLFunction},
 		{name: "query_to_xmlschema SQL text", sql: "SELECT query_to_xmlschema('SELECT 1', true, false, '')", want: OpOpaqueSQLFunction},
 		{name: "query_to_xml_and_xmlschema SQL text", sql: "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')", want: OpOpaqueSQLFunction},
+		{name: "plpgsql function with no body does not panic", sql: "CREATE FUNCTION A() RETURNS void LANGUAGE plpgsql", want: OpUninspectableRoutine},
 		{name: "query_to_xml in batch", sql: "SELECT 1; SELECT query_to_xml('SELECT 1', true, false, '')", want: OpOpaqueSQLFunction},
 		{name: "query_to_xml in prepared statement", sql: "PREPARE p AS SELECT query_to_xml('SELECT 1', true, false, '')", want: OpOpaqueSQLFunction},
 		{name: "ts_stat SQL text", sql: "SELECT * FROM ts_stat('SELECT to_tsvector(set_config(''role'', ''admin'', false))')", want: OpOpaqueSQLFunction},
