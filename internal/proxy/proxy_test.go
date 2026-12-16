@@ -677,6 +677,62 @@ func TestHTTPProxy_RequestContentLengthPreserved(t *testing.T) {
 	require.Equal(t, requestBody, gotBody)
 }
 
+// The upstream must speak HTTP/2: over HTTP/1.1 net/http probes GET and HEAD
+// bodies and hides an empty body of unknown length.
+func TestHTTPProxy_EmptyRequestBodyOverHTTP2(t *testing.T) {
+	tests := []struct {
+		name          string
+		method        string
+		body          string
+		contentLength int64
+		responseRetry bool
+	}{
+		{name: "GET", method: http.MethodGet},
+		{name: "HEAD", method: http.MethodHead},
+		{name: "POST", method: http.MethodPost},
+		{name: "GET with response retry", method: http.MethodGet, responseRetry: true},
+		{name: "GET with unknown length body", method: http.MethodGet, body: "data", contentLength: -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotProto, gotBody string
+			var gotContentLength int64
+			var readErr error
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotProto = r.Proto
+				gotContentLength = r.ContentLength
+				body, err := io.ReadAll(r.Body)
+				gotBody, readErr = string(body), err
+			}))
+			upstream.EnableHTTP2 = true
+			upstream.StartTLS()
+			defer upstream.Close()
+
+			var p *Proxy
+			if tc.responseRetry {
+				authorizer := httptest.NewServer(http.NotFoundHandler())
+				defer authorizer.Close()
+				p = newResponseRetryTestProxy(t, authorizer, http.StatusPaymentRequired, nil, 1<<20)
+			} else {
+				p, _, _, _ = startProxy(t)
+			}
+			p.transport = upstream.Client().Transport.(*http.Transport)
+
+			req := httptest.NewRequest(tc.method, upstream.URL+"/test", strings.NewReader(tc.body))
+			req.ContentLength = tc.contentLength
+			req.TLS.ServerName = "127.0.0.1"
+			recorder := httptest.NewRecorder()
+			p.handleDirectHTTP(recorder, req)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.NoError(t, readErr)
+			require.Equal(t, "HTTP/2.0", gotProto)
+			require.Equal(t, tc.contentLength, gotContentLength)
+			require.Equal(t, tc.body, gotBody)
+		})
+	}
+}
+
 func TestHTTPProxy_ContentLengthPreserved(t *testing.T) {
 	const responseBody = "fixed-size body"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
