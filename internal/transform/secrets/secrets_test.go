@@ -1349,6 +1349,42 @@ func TestReplace_MatchPath_ClearsRawPath(t *testing.T) {
 	require.Empty(t, req.URL.RawPath, "RawPath must be cleared so net/http re-encodes from Path")
 }
 
+func TestReplace_MatchPath_KeepsEncodedSegments(t *testing.T) {
+	cases := []struct {
+		name        string
+		target      string
+		wantEscaped string
+	}{
+		{
+			name:        "encoded slash",
+			target:      "/files/a%2Fb/proxy-tg-token",
+			wantEscaped: "/files/a%2Fb/sk-real-openai-key",
+		},
+		{
+			name:        "encoded slash after token",
+			target:      "/botproxy-tg-token/objects/dir%2Fname.txt",
+			wantEscaped: "/botsk-real-openai-key/objects/dir%2Fname.txt",
+		},
+		{
+			name:        "token used twice",
+			target:      "/proxy-tg-token/a%2Fb/proxy-tg-token",
+			wantEscaped: "/sk-real-openai-key/a%2Fb/sk-real-openai-key",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeSecrets(t, []secretEntry{telegramReplaceEntry()})
+
+			req := telegramReq(tc.target)
+			require.NotEmpty(t, req.URL.RawPath, "net/http should keep the encoded form")
+			doTransform(t, s, req)
+
+			require.Equal(t, tc.wantEscaped, req.URL.EscapedPath())
+			require.NotContains(t, req.URL.RawPath, "proxy-tg-token")
+		})
+	}
+}
+
 func TestReplace_MatchPath_DefaultOff(t *testing.T) {
 	// Without match_path, a proxy_value embedded in the path must be left alone.
 	s := makeSecrets(t, []secretEntry{telegramReplaceEntry(func(e *secretEntry) {
