@@ -217,11 +217,14 @@ func (h *HMACSign) TransformRequest(ctx context.Context, tctx *transform.Transfo
 	}
 
 	timestamp := h.timestampFn(h.now())
+	// Sign the path as it goes on the wire; the venue checks the signature
+	// against the encoded path it receives, not the decoded one.
+	path := req.URL.EscapedPath()
 	msgData := messageData{
 		Timestamp:     timestamp,
 		Method:        req.Method,
-		Path:          req.URL.Path,
-		PathWithQuery: pathWithQuery(req.URL.Path, req.URL.RawQuery),
+		Path:          path,
+		PathWithQuery: pathWithQuery(path, req.URL.RawQuery),
 		Query:         req.URL.RawQuery,
 		Host:          hostmatch.StripPort(req.Host),
 		Body:          string(body),

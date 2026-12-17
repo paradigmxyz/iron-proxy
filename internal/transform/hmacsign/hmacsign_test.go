@@ -3,6 +3,9 @@ package hmacsign
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
@@ -566,4 +569,51 @@ rules: [{host: "api.falconx.io"}]
 	require.Equal(t, transform.ActionContinue, res.Action)
 	require.Equal(t, []string{"the-api-key"}, headers.Values(req.Header, "FX-ACCESS-KEY"))
 	require.NotEmpty(t, headers.Values(req.Header, "FX-ACCESS-SIGN"))
+}
+
+// The venue verifies the signature against the path it receives, so the
+// signed path must keep the client's percent-encoding.
+func TestTransformRequest_SignsEscapedPath(t *testing.T) {
+	cases := []struct {
+		name    string
+		url     string
+		wantMsg string
+	}{
+		{
+			name:    "encoded slash",
+			url:     "https://api.falconx.io/v1/orders/a%2Fb",
+			wantMsg: "1700000000GET/v1/orders/a%2Fb",
+		},
+		{
+			name:    "encoded space with query",
+			url:     "https://api.falconx.io/v1/orders/a%20b?account=acct1",
+			wantMsg: "1700000000GET/v1/orders/a%20b?account=acct1",
+		},
+		{
+			name:    "plain path",
+			url:     "https://api.falconx.io/v1/quotes?account=acct1",
+			wantMsg: "1700000000GET/v1/quotes?account=acct1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := buildTransformWith(t, falconxYAML, mapBuilder(map[string]secrets.Source{
+				"KEY":        &staticSource{name: "key", value: "k"},
+				"SECRET":     &staticSource{name: "secret", value: "c3VwZXJzZWNyZXQ="},
+				"PASSPHRASE": &staticSource{name: "pass", value: "p"},
+			}))
+			h.now = fixedNow(1700000000)
+
+			req := requestWithBody(t, http.MethodGet, tc.url, nil, 1<<20)
+			res, err := h.TransformRequest(context.Background(), newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+
+			mac := hmac.New(sha256.New, []byte("supersecret"))
+			_, err = mac.Write([]byte(tc.wantMsg))
+			require.NoError(t, err)
+			want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+			require.Equal(t, []string{want}, headers.Values(req.Header, "FX-ACCESS-SIGN"))
+		})
+	}
 }
