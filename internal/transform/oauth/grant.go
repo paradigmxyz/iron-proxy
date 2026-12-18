@@ -8,7 +8,9 @@ import (
 	"hash"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
+	"strings"
 
 	"github.com/zeebo/blake3"
 	"golang.org/x/oauth2"
@@ -303,12 +305,13 @@ func (s *passwordSource) Token() (*oauth2.Token, error) {
 }
 
 // clientCredentialsTokenSource builds a token source for the RFC 6749 4.4
-// client_credentials grant from discrete client_id and client_secret sources.
+// client_credentials grant with a secret or an RFC 7523 2.2 JWT client assertion.
 func clientCredentialsTokenSource(ctx context.Context, vals map[string]string, scopes []string, tokenURL string) (oauth2.TokenSource, error) {
 	clientID := vals[fieldClientID]
 	clientSecret := vals[fieldClientSecret]
-	if clientID == "" || clientSecret == "" {
-		return nil, fmt.Errorf("client_credentials grant needs a client id and client secret")
+	clientAssertion := strings.TrimSpace(vals[fieldClientAssertion])
+	if clientID == "" || (clientSecret == "" && clientAssertion == "") {
+		return nil, fmt.Errorf("client_credentials grant needs a client id and client secret or client assertion")
 	}
 	cfg := &clientcredentials.Config{
 		ClientID:     clientID,
@@ -316,6 +319,12 @@ func clientCredentialsTokenSource(ctx context.Context, vals map[string]string, s
 		TokenURL:     tokenURL,
 		Scopes:       scopes,
 		AuthStyle:    oauth2.AuthStyleInParams,
+	}
+	if clientAssertion != "" {
+		cfg.EndpointParams = url.Values{
+			"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+			"client_assertion":      {clientAssertion},
+		}
 	}
 	return cfg.TokenSource(ctx), nil
 }
@@ -325,14 +334,16 @@ func clientCredentialsTokenSource(ctx context.Context, vals map[string]string, s
 // refresh token) is unrecoverable and needs a human, so it logs at error
 // level; everything else is potentially transient and logs at warn.
 func (e *tokenEntry) logMintFailure(err error) string {
+	// A token endpoint can echo a rejected client assertion in its error response.
+	if e.sources[fieldClientAssertion] != nil {
+		err = errors.New("client assertion exchange failed")
+	}
 	reason, unrecoverable := classifyMintError(err)
 	level := slog.LevelWarn
 	if unrecoverable {
 		level = slog.LevelError
 	}
 	if e.logger != nil {
-		// err may carry the token endpoint's error response, which is the
-		// standard OAuth2 error JSON and contains no credential material.
 		e.logger.Log(context.Background(), level, "oauth_token mint failed",
 			"grant", e.grant, "reason", reason, "error", err)
 	}

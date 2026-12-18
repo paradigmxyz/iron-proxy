@@ -50,15 +50,16 @@ const (
 // key in the resolved-value map handed to the token-source builders, so the
 // two sides stay in sync.
 const (
-	fieldRefreshToken = "refresh_token"
-	fieldClientID     = "client_id"
-	fieldClientSecret = "client_secret"
-	fieldUsername     = "username"
-	fieldPassword     = "password"
-	fieldIssuer       = "issuer"
-	fieldSubject      = "subject"
-	fieldPrivateKey   = "private_key"
-	fieldPrivateKeyID = "private_key_id"
+	fieldRefreshToken    = "refresh_token"
+	fieldClientID        = "client_id"
+	fieldClientSecret    = "client_secret"
+	fieldClientAssertion = "client_assertion"
+	fieldUsername        = "username"
+	fieldPassword        = "password"
+	fieldIssuer          = "issuer"
+	fieldSubject         = "subject"
+	fieldPrivateKey      = "private_key"
+	fieldPrivateKeyID    = "private_key_id"
 )
 
 // stubAccessToken is the placeholder bearer returned to clients that fetch a
@@ -87,15 +88,16 @@ type tokenEntryConfig struct {
 	// clients. Username and Password are only used by the password grant.
 	// Issuer/Subject/PrivateKey/PrivateKeyID are only used by the jwt_bearer
 	// grant.
-	RefreshToken yaml.Node `yaml:"refresh_token"`
-	ClientID     yaml.Node `yaml:"client_id"`
-	ClientSecret yaml.Node `yaml:"client_secret"`
-	Username     yaml.Node `yaml:"username"`
-	Password     yaml.Node `yaml:"password"`
-	Issuer       yaml.Node `yaml:"issuer"`
-	Subject      yaml.Node `yaml:"subject"`
-	PrivateKey   yaml.Node `yaml:"private_key"`
-	PrivateKeyID yaml.Node `yaml:"private_key_id"`
+	RefreshToken    yaml.Node `yaml:"refresh_token"`
+	ClientID        yaml.Node `yaml:"client_id"`
+	ClientSecret    yaml.Node `yaml:"client_secret"`
+	ClientAssertion yaml.Node `yaml:"client_assertion"`
+	Username        yaml.Node `yaml:"username"`
+	Password        yaml.Node `yaml:"password"`
+	Issuer          yaml.Node `yaml:"issuer"`
+	Subject         yaml.Node `yaml:"subject"`
+	PrivateKey      yaml.Node `yaml:"private_key"`
+	PrivateKeyID    yaml.Node `yaml:"private_key_id"`
 
 	// Audience is the JWT "aud" claim for the jwt_bearer grant. It is a plain
 	// string because it is a per-provider constant (e.g. "account.docusign.com",
@@ -283,6 +285,9 @@ func buildCredentialSources(tc tokenEntryConfig, logger *slog.Logger, buildSourc
 		return sources, nil
 	}
 
+	if isSet(tc.ClientAssertion) && tc.Grant != grantClientCredentials {
+		return nil, fmt.Errorf("client_assertion is only supported for client_credentials")
+	}
 	switch tc.Grant {
 	case grantRefreshToken:
 		if !isSet(tc.RefreshToken) {
@@ -301,13 +306,19 @@ func buildCredentialSources(tc tokenEntryConfig, logger *slog.Logger, buildSourc
 		return buildAll(fields)
 
 	case grantClientCredentials:
-		if !isSet(tc.ClientID) || !isSet(tc.ClientSecret) {
-			return nil, fmt.Errorf("client_credentials grant requires \"client_id\" and \"client_secret\"")
+		if !isSet(tc.ClientID) {
+			return nil, fmt.Errorf("client_credentials grant requires \"client_id\"")
 		}
-		return buildAll(map[string]yaml.Node{
-			fieldClientID:     tc.ClientID,
-			fieldClientSecret: tc.ClientSecret,
-		})
+		if isSet(tc.ClientSecret) == isSet(tc.ClientAssertion) {
+			return nil, fmt.Errorf("client_credentials grant requires exactly one of \"client_secret\" or \"client_assertion\"")
+		}
+		fields := map[string]yaml.Node{fieldClientID: tc.ClientID}
+		if isSet(tc.ClientAssertion) {
+			fields[fieldClientAssertion] = tc.ClientAssertion
+		} else {
+			fields[fieldClientSecret] = tc.ClientSecret
+		}
+		return buildAll(fields)
 
 	case grantPassword:
 		if !isSet(tc.Username) || !isSet(tc.Password) {
