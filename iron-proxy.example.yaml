@@ -393,7 +393,7 @@ transforms:
   #
   # grant is one of:
   #   refresh_token       RFC 6749 — a refresh token plus a client id
-  #   client_credentials  RFC 6749 4.4 — a client id and secret
+  #   client_credentials  RFC 6749 4.4 — client_id and either client_secret or client_assertion
   #   password            RFC 6749 4.3 — username + password + client id
   #                       (+ optional client secret). Used by vendors that
   #                       trade a service-account login for a bearer.
@@ -437,6 +437,18 @@ transforms:
   #           - "https://www.googleapis.com/auth/gmail.readonly"
   #         rules:
   #           - host: "gmail.googleapis.com"
+  #       # RFC 7523 2.2: use a projected JWT as client authentication,
+  #       # not as a jwt_bearer grant. Set a short ttl to pick up file rotation;
+  #       # without a ttl the source caches its first successful read indefinitely.
+  #       - grant: client_credentials
+  #         require: true
+  #         client_id: {type: env, var: WORKLOAD_CLIENT_ID}
+  #         client_assertion: {type: file, path: /run/identity/token, ttl: 1m}
+  #         token_endpoint: "https://login.example.com/oauth2/token"
+  #         scopes: ["api://example/.default"]
+  #         rules:
+  #           - host: "workload.example.com"
+  #             require_tls: true
   #       # Both fields pulled out of one JSON secret with json_key.
   #       - grant: client_credentials
   #         client_id:

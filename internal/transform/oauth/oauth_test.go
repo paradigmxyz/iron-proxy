@@ -134,6 +134,13 @@ func ccBuilder() sourceBuilder {
 	})
 }
 
+func clientAssertionBuilder(clientAssertion secrets.Source) sourceBuilder {
+	return mapBuilder(map[string]secrets.Source{
+		"CID":        &staticSource{name: "cid", value: "test-client-id"},
+		"CASSERTION": clientAssertion,
+	})
+}
+
 // --- generic helpers ---
 
 func yamlFromString(t *testing.T, src string) yaml.Node {
@@ -264,7 +271,7 @@ tokens:
 			wantError: "requires \"refresh_token\"",
 		},
 		{
-			name: "client_credentials missing client_secret",
+			name: "client_credentials missing authentication",
 			yaml: `
 tokens:
   - grant: client_credentials
@@ -273,7 +280,35 @@ tokens:
     rules:
       - host: "example.com"
 `,
-			wantError: "requires \"client_id\" and \"client_secret\"",
+			wantError: "requires exactly one of",
+		},
+		{
+			name: "client_credentials with both authentication methods",
+			yaml: `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "https://t.example.com/token"
+    rules:
+      - host: "example.com"
+`,
+			wantError: "requires exactly one of",
+		},
+		{
+			name: "client_assertion with refresh_token",
+			yaml: `
+tokens:
+  - grant: refresh_token
+    client_id: {type: env, var: CID}
+    refresh_token: {type: env, var: REFRESH}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "https://t.example.com/token"
+    rules:
+      - host: "example.com"
+`,
+			wantError: "client_assertion is only supported for client_credentials",
 		},
 		{
 			name: "password missing username",
@@ -466,6 +501,132 @@ tokens:
 	require.Equal(t, "test-client-id", form.Get("client_id"))
 	require.Equal(t, "test-client-secret", form.Get("client_secret"))
 	require.Equal(t, "api.read", form.Get("scope"))
+}
+
+func TestClientCredentialsGrant_ClientAssertion(t *testing.T) {
+	srv := newTokenServer(t, nil)
+	clientAssertion := &staticSource{name: "client_assertion", value: "synthetic.jwt.value\n"}
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "`+srv.URL+`/token"
+    scopes: ["api.read"]
+    rules:
+      - host: "api.example.com"
+`, clientAssertionBuilder(clientAssertion))
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/things")
+	res, err := o.TransformRequest(context.Background(), newContext(), req)
+	require.NoError(t, err)
+	require.Equal(t, transform.ActionContinue, res.Action)
+	require.Equal(t, "Bearer minted-token", req.Header.Get("Authorization"))
+
+	require.Empty(t, srv.LastHeaders().Get("Authorization"))
+	form := srv.LastForm()
+	require.Equal(t, "client_credentials", form.Get("grant_type"))
+	require.Equal(t, "test-client-id", form.Get("client_id"))
+	require.Equal(t, "synthetic.jwt.value", form.Get("client_assertion"))
+	require.Equal(t, "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", form.Get("client_assertion_type"))
+	require.Equal(t, "api.read", form.Get("scope"))
+	require.NotContains(t, form, "client_secret")
+}
+
+func TestClientCredentialsGrant_ClientAssertionRotation(t *testing.T) {
+	var mintCount atomic.Int64
+	srv := newTokenServer(t, func(url.Values) (int, map[string]any) {
+		return http.StatusOK, map[string]any{
+			"access_token": fmt.Sprintf("minted-token-%d", mintCount.Add(1)),
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		}
+	})
+	clientAssertion := &staticSource{name: "client_assertion", value: "first.jwt.value"}
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "`+srv.URL+`/token"
+    rules:
+      - host: "api.example.com"
+`, clientAssertionBuilder(clientAssertion))
+
+	for i := 0; i < 2; i++ {
+		req := newRequest(t, http.MethodGet, "https://api.example.com/v1/things")
+		_, err := o.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, "Bearer minted-token-1", req.Header.Get("Authorization"))
+	}
+	require.Equal(t, 1, srv.Calls())
+	require.Equal(t, "first.jwt.value", srv.LastForm().Get("client_assertion"))
+
+	clientAssertion.value = "second.jwt.value"
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/things")
+	_, err := o.TransformRequest(context.Background(), newContext(), req)
+	require.NoError(t, err)
+	require.Equal(t, "Bearer minted-token-2", req.Header.Get("Authorization"))
+	require.Equal(t, 2, srv.Calls())
+	require.Equal(t, "second.jwt.value", srv.LastForm().Get("client_assertion"))
+}
+
+func TestClientCredentialsGrant_EmptyClientAssertion(t *testing.T) {
+	srv := newTokenServer(t, nil)
+	clientAssertion := &staticSource{name: "client_assertion", value: "  "}
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, clientAssertionBuilder(clientAssertion))
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/things")
+	res, err := o.TransformRequest(context.Background(), newContext(), req)
+	require.NoError(t, err)
+	require.Equal(t, transform.ActionReject, res.Action)
+	require.Zero(t, srv.Calls())
+}
+
+func TestClientCredentialsGrant_RejectedClientAssertionIsRedacted(t *testing.T) {
+	srv := newTokenServer(t, func(form url.Values) (int, map[string]any) {
+		return http.StatusBadRequest, map[string]any{
+			"error":             "invalid_client",
+			"error_description": form.Get("client_assertion"),
+		}
+	})
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	clientAssertion := &staticSource{name: "client_assertion", value: "synthetic.jwt.value"}
+	var c config
+	node := yamlFromString(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_assertion: {type: env, var: CASSERTION}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`)
+	require.NoError(t, node.Decode(&c))
+	o, err := newFromConfig(c, logger, clientAssertionBuilder(clientAssertion))
+	require.NoError(t, err)
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/things")
+	tctx := newContext()
+	res, err := o.TransformRequest(context.Background(), tctx, req)
+	require.NoError(t, err)
+	require.Equal(t, transform.ActionReject, res.Action)
+	require.Equal(t, 1, srv.Calls())
+	require.Equal(t, clientAssertion.value, srv.LastForm().Get("client_assertion"))
+	require.NotContains(t, logs.String(), clientAssertion.value)
+	require.NotContains(t, fmt.Sprint(tctx.DrainAnnotations()), clientAssertion.value)
+	require.NotContains(t, string(decodeBody(t, res.Response)), clientAssertion.value)
 }
 
 // --- caching, matching, injection behavior ---
