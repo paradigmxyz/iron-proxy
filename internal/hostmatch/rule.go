@@ -52,11 +52,11 @@ func (r *Rule) MatchesRequest(req *http.Request) bool {
 // back to 443 for TLS requests and 80 for plain HTTP when no port is present.
 func requestPort(req *http.Request) (int, bool) {
 	if _, portStr, err := net.SplitHostPort(req.Host); err == nil {
-		p, convErr := strconv.Atoi(portStr)
-		if convErr != nil || p < 1 || p > 65535 {
+		p, convErr := strconv.ParseUint(portStr, 10, 16)
+		if convErr != nil || p < 1 {
 			return 0, false
 		}
-		return p, true
+		return int(p), true
 	}
 	if req.TLS != nil {
 		return 443, true

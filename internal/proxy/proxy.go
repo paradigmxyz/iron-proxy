@@ -348,7 +348,7 @@ func notReadyResponse() *http.Response {
 // validateRequest rejects request shapes that policy and the upstream could
 // interpret differently. It returns a machine-readable reason for the audit
 // trace and a client-facing message, or ("", "") when r is acceptable.
-func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
+func (p *Proxy) validateRequest(r *http.Request, tunnelInfo *transform.TunnelInfo) (reason, msg string) {
 	if r.Host == "" {
 		return "missing_host", "missing Host header"
 	}
@@ -381,6 +381,19 @@ func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
 			slog.String("host", r.Host),
 		)
 		return "sni_host_mismatch", "SNI and Host header mismatch"
+	}
+	if tunnelInfo != nil && tunnelInfo.Target != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if !sameAuthority(r.Host, tunnelInfo.Target, scheme) {
+			p.logger.Warn("Host does not match CONNECT target",
+				slog.String("connect_target", tunnelInfo.Target),
+				slog.String("host", r.Host),
+			)
+			return "connect_authority_mismatch", "Host does not match CONNECT target"
+		}
 	}
 	return "", ""
 }
@@ -454,7 +467,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		result.Tenant = tenantToken
 	}
 
-	if reason, msg := p.validateRequest(r); reason != "" {
+	if reason, msg := p.validateRequest(r, tunnelInfo); reason != "" {
 		markInvalidRequest(result, reason)
 		http.Error(w, msg, http.StatusBadRequest)
 		return
@@ -1170,6 +1183,29 @@ func containsDotSegments(p string) bool {
 		}
 	}
 	return false
+}
+
+// sameAuthority reports whether an inner request's Host names the same origin
+// as the CONNECT target: host compared ASCII case-insensitively, port by value,
+// with the scheme's default port filled in when absent (RFC 9110 §4.2.3).
+func sameAuthority(innerHost, connectTarget, scheme string) bool {
+	def := "443"
+	if scheme == "http" {
+		def = "80"
+	}
+	ih, ip := hostPortOrDefault(innerHost, def)
+	ch, cp := hostPortOrDefault(connectTarget, def)
+	return hostmatch.ASCIILower(ih) == hostmatch.ASCIILower(ch) && ip == cp
+}
+
+// hostPortOrDefault splits host:port, using def when no port is present. A
+// bracketed IPv6 literal without a port is unwrapped so it compares equal to
+// the host net.SplitHostPort returns for the with-port form.
+func hostPortOrDefault(hostport, def string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"), def
 }
 
 func copyHeaders(dst, src http.Header) {
