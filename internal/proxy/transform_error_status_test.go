@@ -63,21 +63,33 @@ func TestTunnel_CONNECT_TransformErrorIs503(t *testing.T) {
 	_, err = fmt.Fprintf(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	require.NoError(t, err)
 
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	require.Equal(t, "1", resp.Header.Get("Retry-After"))
+	require.True(t, resp.Close)
 
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
+	require.Equal(t, transformErrorMessage+"\n", string(body))
 	require.NotContains(t, string(body), "authz backend timeout")
 	require.NotContains(t, string(body), "failing-authz")
 
+	err = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	require.NoError(t, err)
+	_, err = br.Peek(1)
+	require.ErrorIs(t, err, io.EOF)
+
 	select {
 	case r := <-audited:
+		require.Equal(t, transform.ActionContinue, r.Action)
 		require.Equal(t, http.StatusServiceUnavailable, r.StatusCode)
 		require.Error(t, r.Err)
+		require.Len(t, r.RequestTransforms, 1)
+		require.Equal(t, "failing-authz", r.RequestTransforms[0].Name)
+		require.ErrorContains(t, r.RequestTransforms[0].Err, "authz backend timeout")
 	case <-time.After(2 * time.Second):
 		t.Fatal("no audit entry for the CONNECT")
 	}
