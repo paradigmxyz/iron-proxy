@@ -30,6 +30,7 @@ const (
 	ReasonOversizeBody       = "oversize_body"
 	ReasonMalformedJSONRPC   = "malformed_jsonrpc"
 	ReasonBatchNotSupported  = "batch_not_supported"
+	ReasonBodyNotAllowed     = "body_not_allowed"
 )
 
 // Decision values recorded on audit messages.

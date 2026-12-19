@@ -148,6 +148,99 @@ func TestEvaluateRequestSkipsNonJSON(t *testing.T) {
 	require.Empty(t, tr.Messages)
 }
 
+func TestEvaluateRequestNonPostAllowsEmptyBodyShapes(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+	u, _ := url.Parse("https://mcp.github.com/mcp")
+
+	cases := []struct {
+		name   string
+		method string
+		body   io.ReadCloser
+	}{
+		{name: "get nil body", method: http.MethodGet, body: nil},
+		{name: "delete http.NoBody", method: http.MethodDelete, body: http.NoBody},
+		{name: "delete empty buffered", method: http.MethodDelete, body: transform.NewBufferedBody(io.NopCloser(strings.NewReader("")), 0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &http.Request{
+				Method: tc.method,
+				Host:   "mcp.github.com",
+				URL:    u,
+				Header: http.Header{},
+				Body:   tc.body,
+			}
+			tr := &Trace{Server: s.Name}
+			resp, err := p.EvaluateRequest(s, req, tr)
+			require.NoError(t, err)
+			require.Nil(t, resp)
+			require.Empty(t, tr.Messages)
+		})
+	}
+}
+
+func TestEvaluateRequestDeniesNonPostWithBody(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+	u, _ := url.Parse("https://mcp.github.com/mcp")
+
+	payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"}}`
+	cases := []struct {
+		name          string
+		method        string
+		body          string
+		contentLength int64
+		maxBytes      int64
+	}{
+		{name: "get json body", method: http.MethodGet, body: payload, contentLength: int64(len(payload))},
+		{name: "delete json body", method: http.MethodDelete, body: payload, contentLength: int64(len(payload))},
+		{name: "put json body", method: http.MethodPut, body: payload, contentLength: int64(len(payload))},
+		{name: "delete whitespace body", method: http.MethodDelete, body: " \r\n\t", contentLength: 4},
+		{name: "put chunked body", method: http.MethodPut, body: payload, contentLength: -1},
+		{name: "put chunked truncated body", method: http.MethodPut, body: strings.Repeat(" ", 8) + payload, contentLength: -1, maxBytes: 8},
+		{name: "get declared length exceeds read", method: http.MethodGet, body: "", contentLength: 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &http.Request{
+				Method:        tc.method,
+				Host:          "mcp.github.com",
+				URL:           u,
+				Header:        http.Header{"Content-Type": {"application/json"}},
+				ContentLength: tc.contentLength,
+				Body:          transform.NewBufferedBody(io.NopCloser(strings.NewReader(tc.body)), tc.maxBytes),
+			}
+			tr := &Trace{Server: s.Name}
+			resp, err := p.EvaluateRequest(s, req, tr)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			require.Len(t, tr.Messages, 1)
+			require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+			require.Equal(t, ReasonBodyNotAllowed, tr.Messages[0].Reason)
+		})
+	}
+}
+
+func TestEvaluateRequestNonPostUnbufferedBodyErrors(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+	u, _ := url.Parse("https://mcp.github.com/mcp")
+
+	req := &http.Request{
+		Method: http.MethodDelete,
+		Host:   "mcp.github.com",
+		URL:    u,
+		Header: http.Header{},
+		Body:   io.NopCloser(strings.NewReader("unexpected")),
+	}
+	tr := &Trace{Server: s.Name}
+	resp, err := p.EvaluateRequest(s, req, tr)
+	require.Error(t, err)
+	require.Nil(t, resp)
+}
+
 func TestEvaluateRequestMalformedDenies(t *testing.T) {
 	p := newTestPolicy(t)
 	s := p.MatchServer(newJSONRequest(t, "{}"))
