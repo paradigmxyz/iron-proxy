@@ -1531,21 +1531,63 @@ func TestLazy_FailureCachedAcrossRequests(t *testing.T) {
 }
 
 func TestSecrets_BodySwapKeepsBytesBeyondLimit(t *testing.T) {
-	s := makeSecrets(t, []secretEntry{defaultEntry(func(e *secretEntry) {
-		e.MatchHeaders = nil
-		e.MatchBody = true
-	})})
-
 	prefix := `{"api_key": "proxy-openai-abc123"`
 	tail := `, "model": "gpt-4"}`
 
-	req := openaiReq("POST", "/v1/chat")
-	req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(prefix+tail)), int64(len(prefix)))
-	req.ContentLength = int64(len(prefix + tail))
+	cases := []struct {
+		name    string
+		entries []secretEntry
+		want    string
+	}{
+		{
+			name: "hit keeps tail",
+			entries: []secretEntry{defaultEntry(func(e *secretEntry) {
+				e.MatchHeaders = nil
+				e.MatchBody = true
+			})},
+			want: `{"api_key": "sk-real-openai-key", "model": "gpt-4"}`,
+		},
+		{
+			name: "miss keeps tail",
+			entries: []secretEntry{defaultEntry(func(e *secretEntry) {
+				e.Source = envSource("ANTHROPIC_API_KEY")
+				e.ProxyValue = "proxy-anthropic-xyz789"
+				e.MatchHeaders = nil
+				e.MatchBody = true
+			})},
+			want: prefix + tail,
+		},
+		{
+			name: "miss then hit keeps tail",
+			entries: []secretEntry{
+				defaultEntry(func(e *secretEntry) {
+					e.Source = envSource("ANTHROPIC_API_KEY")
+					e.ProxyValue = "proxy-anthropic-xyz789"
+					e.MatchHeaders = nil
+					e.MatchBody = true
+				}),
+				defaultEntry(func(e *secretEntry) {
+					e.MatchHeaders = nil
+					e.MatchBody = true
+				}),
+			},
+			want: `{"api_key": "sk-real-openai-key", "model": "gpt-4"}`,
+		},
+	}
 
-	doTransform(t, s, req)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeSecrets(t, tc.entries)
 
-	result, err := io.ReadAll(transform.RequireBufferedBody(req.Body).StreamingReader())
-	require.NoError(t, err)
-	require.Equal(t, `{"api_key": "sk-real-openai-key", "model": "gpt-4"}`, string(result))
+			req := openaiReq("POST", "/v1/chat")
+			req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(prefix+tail)), int64(len(prefix)))
+			req.ContentLength = int64(len(prefix + tail))
+
+			doTransform(t, s, req)
+
+			result, err := io.ReadAll(transform.RequireBufferedBody(req.Body).StreamingReader())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(result))
+		})
+	}
 }

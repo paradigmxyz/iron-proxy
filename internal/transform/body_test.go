@@ -155,6 +155,9 @@ func TestBufferedBody_BeyondLimit(t *testing.T) {
 			require.Equal(t, tc.wantLen, body.Len())
 			require.Equal(t, tc.wantForward, body.ForwardedLength(int64(len(tc.input))))
 			require.Equal(t, int64(-1), body.ForwardedLength(-1))
+			if tc.wantLen == -1 {
+				require.Equal(t, int64(-1), body.ForwardedLength(3))
+			}
 
 			forwarded, err := io.ReadAll(body.StreamingReader())
 			require.NoError(t, err)

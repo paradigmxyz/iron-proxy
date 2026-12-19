@@ -19,7 +19,7 @@ import (
 // only the first maxBytes, and StreamingReader() forwards the rest.
 type BufferedBody struct {
 	once     sync.Once
-	mu       sync.Mutex // protects pos only
+	mu       sync.Mutex // protects data and pos
 	original io.ReadCloser
 	rest     io.ReadCloser // bytes beyond maxBytes, unread by transforms
 	data     []byte
@@ -96,7 +96,13 @@ func (b *BufferedBody) ForwardedLength(declared int64) int64 {
 	if b.rest == nil || declared < 0 {
 		return declared
 	}
-	return declared - b.maxBytes + int64(len(b.data))
+	if declared < b.maxBytes {
+		return -1
+	}
+	b.mu.Lock()
+	n := int64(len(b.data))
+	b.mu.Unlock()
+	return declared - b.maxBytes + n
 }
 
 // Reset rewinds the read position to the beginning so the body can be
@@ -119,9 +125,10 @@ func (b *BufferedBody) StreamingReader() io.Reader {
 		return r
 	}
 	b.mu.Lock()
+	data := b.data
 	pos := b.pos
 	b.mu.Unlock()
-	buffered := bytes.NewReader(b.data[pos:])
+	buffered := bytes.NewReader(data[pos:])
 	if b.rest != nil {
 		return io.MultiReader(buffered, b.rest)
 	}
@@ -134,7 +141,10 @@ func (b *BufferedBody) Len() int {
 	if b.original != nil || b.rest != nil {
 		return -1
 	}
-	return len(b.data)
+	b.mu.Lock()
+	n := len(b.data)
+	b.mu.Unlock()
+	return n
 }
 
 // Close closes the underlying reader if it has not been consumed.

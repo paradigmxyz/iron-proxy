@@ -160,6 +160,26 @@ func TestEvaluateRequestMalformedDenies(t *testing.T) {
 	require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
 }
 
+func TestEvaluateRequestChunkedOversizeDenies(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	prefix := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	tail := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_repo"}}`
+
+	req := newJSONRequest(t, prefix)
+	req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(prefix+tail)), int64(len(prefix)))
+	req.ContentLength = -1
+
+	tr := &Trace{Server: s.Name}
+	resp, err := p.EvaluateRequest(s, req, tr)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, tr.Messages, 1)
+	require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+	require.Equal(t, ReasonOversizeBody, tr.Messages[0].Reason)
+}
+
 func TestEvaluateRequestDeniesCaseVariantKeys(t *testing.T) {
 	p := newTestPolicy(t)
 	s := p.MatchServer(newJSONRequest(t, "{}"))

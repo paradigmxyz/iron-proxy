@@ -66,9 +66,10 @@ func (p *Policy) EvaluateRequest(server *Server, req *http.Request, trace *Trace
 	}
 	bb.Reset()
 
-	// If the upstream Content-Length exceeded the buffered body cap, the
-	// read returned a truncated body and we cannot reliably parse JSON-RPC.
-	if req.ContentLength > 0 && int64(len(body)) < req.ContentLength {
+	// If the upstream Content-Length exceeded the buffered body cap, or a
+	// chunked body hit the cap so unread bytes may remain, we cannot reliably
+	// inspect the full JSON-RPC payload.
+	if (req.ContentLength > 0 && int64(len(body)) < req.ContentLength) || (req.ContentLength < 0 && bb.Len() < 0) {
 		trace.Append(Message{
 			Direction: DirectionRequest,
 			Decision:  DecisionDeny,

@@ -580,8 +580,9 @@ func (s *Secrets) swapBody(req *http.Request, sec *resolvedSecret, realValue str
 	}
 
 	if !bytes.Contains(data, []byte(sec.proxyValue)) {
-		// Put the body back so the next body-matching secret can read it.
-		req.Body = transform.NewBufferedBodyFromBytes(data)
+		// Rewind so the next body-matching secret can read it without dropping
+		// bytes beyond max_request_body_bytes.
+		transform.RequireBufferedBody(req.Body).Reset()
 		return ""
 	}
 
