@@ -26,11 +26,20 @@ var metadataAddresses = []netip.Addr{
 var DefaultDenyCIDRs = defaultDenyCIDRs()
 
 func defaultDenyCIDRs() []string {
-	cidrs := make([]string, 0, len(metadataAddresses)+2)
+	cidrs := make([]string, 0, len(metadataAddresses)+8)
 	for _, address := range metadataAddresses {
 		cidrs = append(cidrs, netip.PrefixFrom(address, address.BitLen()).String())
 	}
-	return append(cidrs, "127.0.0.0/8", "::1/128")
+	return append(cidrs,
+		"127.0.0.0/8",
+		"::1/128",
+		"0.0.0.0/8",
+		"::/128",
+		"169.254.0.0/16",
+		"fe80::/10",
+		"64:ff9b::/96",
+		"2002::/16",
+	)
 }
 
 // ContainsMetadataAddress reports whether prefix contains a known cloud
@@ -131,15 +140,42 @@ func (g *Guard) match(ip netip.Addr) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
+// Enabled reports whether the guard has any configured deny prefixes.
+func (g *Guard) Enabled() bool {
+	return g != nil && len(g.prefixes) > 0
+}
+
+// CheckAddr returns a *DenyError if addr is unspecified or falls inside any
+// configured deny prefix. Any IPv6 zone is ignored and 4-in-6 mapped addresses
+// are unmapped before matching.
+func (g *Guard) CheckAddr(addr netip.Addr) error {
+	return g.checkAddr(addr, addr.String())
+}
+
+func (g *Guard) checkAddr(addr netip.Addr, rawHost string) error {
+	unmapped := addr.WithZone("").Unmap()
+	if unmapped.IsUnspecified() {
+		return &DenyError{
+			Address: rawHost,
+			Prefix:  netip.PrefixFrom(unmapped, unmapped.BitLen()),
+		}
+	}
+	if g == nil || len(g.prefixes) == 0 {
+		return nil
+	}
+	if p, denied := g.match(unmapped); denied {
+		return &DenyError{Address: rawHost, Prefix: p}
+	}
+	return nil
+}
+
 // DialControl is the net.Dialer.Control hook. Go invokes it after DNS
 // resolution with the literal "host:port" about to be connected to; host is
 // already an IP at this point, so name-based dials and IP-literal dials
 // (e.g. SOCKS5 IPv4 atyp) are both covered. Returning an error aborts the
-// connect. An address that cannot be parsed is refused rather than allowed.
+// connect. Unspecified addresses (0.0.0.0, ::) are always refused. An address
+// that cannot be parsed is refused when the guard has prefixes configured.
 func (g *Guard) DialControl(_ string, address string, _ syscall.RawConn) error {
-	if g == nil || len(g.prefixes) == 0 {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -149,10 +185,10 @@ func (g *Guard) DialControl(_ string, address string, _ syscall.RawConn) error {
 	ipStr, _, _ := strings.Cut(host, "%")
 	addr, err := netip.ParseAddr(ipStr)
 	if err != nil {
+		if g == nil || len(g.prefixes) == 0 {
+			return nil
+		}
 		return fmt.Errorf("upstream_deny_cidrs: refusing unparseable dial address %q", address)
 	}
-	if p, denied := g.match(addr); denied {
-		return &DenyError{Address: host, Prefix: p}
-	}
-	return nil
+	return g.checkAddr(addr, host)
 }

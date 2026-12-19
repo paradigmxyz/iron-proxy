@@ -10,6 +10,7 @@ package mcp
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -158,6 +159,15 @@ func Compile(c Config) (*Policy, error) {
 		if err != nil {
 			return nil, err
 		}
+		for idx := range rules {
+			if len(rules[idx].Paths) > 0 {
+				lower := make([]string, len(rules[idx].Paths))
+				for k, path := range rules[idx].Paths {
+					lower[k] = strings.ToLower(path)
+				}
+				rules[idx].Paths = lower
+			}
+		}
 
 		s := &Server{
 			Name:         sc.Name,
@@ -191,13 +201,23 @@ func (p *Policy) ErrorCode() int       { return p.errorCode }
 func (p *Policy) ErrorMessage() string { return p.errorMessage }
 
 // MatchServer returns the first server whose rules match the request, or nil.
+// Paths are matched case-insensitively so path-case variants cannot bypass MCP
+// inspection.
 func (p *Policy) MatchServer(req *http.Request) *Server {
-	if p == nil {
+	if p == nil || req == nil {
 		return nil
+	}
+	matchReq := req
+	if req.URL != nil {
+		u := *req.URL
+		u.Path = strings.ToLower(u.Path)
+		rCopy := *req
+		rCopy.URL = &u
+		matchReq = &rCopy
 	}
 	for _, s := range p.servers {
 		for _, r := range s.rules {
-			if r.MatchesRequest(req) {
+			if r.MatchesRequest(matchReq) {
 				return s
 			}
 		}

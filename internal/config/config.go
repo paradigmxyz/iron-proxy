@@ -14,6 +14,10 @@ import (
 )
 
 const (
+	// DefaultMaxResponseBodyBytes is the default cap on buffered response
+	// bodies when a transform reads the response body.
+	DefaultMaxResponseBodyBytes = 16 << 20 // 16 MiB
+
 	// DefaultUpstreamResponseHeaderTimeout is the default cap on how long the
 	// proxy waits for upstream response headers before returning 502.
 	DefaultUpstreamResponseHeaderTimeout = 30 * time.Second
@@ -289,7 +293,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Proxy.MaxRequestBodyBytes == 0 {
 		cfg.Proxy.MaxRequestBodyBytes = 1 << 20 // 1 MiB
 	}
-	// MaxResponseBodyBytes defaults to 0 (uncapped).
+	if cfg.Proxy.MaxResponseBodyBytes == 0 {
+		cfg.Proxy.MaxResponseBodyBytes = DefaultMaxResponseBodyBytes
+	}
 	if cfg.Proxy.UpstreamResponseHeaderTimeout == 0 {
 		cfg.Proxy.UpstreamResponseHeaderTimeout = Duration(DefaultUpstreamResponseHeaderTimeout)
 	}

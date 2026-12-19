@@ -102,6 +102,23 @@ func (a *Allowlist) matches(tctx *transform.TransformContext, req *http.Request)
 	return hostmatch.MatchAnyRule(a.rules, req)
 }
 
+// AllowsHost reports whether host matches any rule's host/CIDR matcher
+// (ignoring port, method, and path restrictions), or whether the allowlist is
+// in warn-only mode. Used before TLS leaf cert minting so disallowed SNIs do
+// not trigger key generation or cache eviction.
+func (a *Allowlist) AllowsHost(host string) bool {
+	if a.warn {
+		return true
+	}
+	h := hostmatch.StripPort(host)
+	for _, r := range a.rules {
+		if r.Matcher.Matches(h) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Allowlist) TransformResponse(_ context.Context, _ *transform.TransformContext, _ *http.Request, _ *http.Response) (*transform.TransformResult, error) {
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
 }

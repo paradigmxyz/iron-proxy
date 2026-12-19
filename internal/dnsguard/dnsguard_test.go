@@ -206,6 +206,76 @@ func TestIsDenied_Zoned(t *testing.T) {
 	require.True(t, g.IsDenied(netip.MustParseAddr("::ffff:127.0.0.1%eth0")))
 }
 
+func TestDefaultDenyCIDRsBlockSpecialAddresses(t *testing.T) {
+	guard, err := New(DefaultDenyCIDRs)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name    string
+		addr    string
+		dialStr string
+	}{
+		{name: "IPv4 unspecified", addr: "0.0.0.0", dialStr: "0.0.0.0:443"},
+		{name: "IPv6 unspecified", addr: "::", dialStr: "[::]:443"},
+		{name: "4-in-6 unspecified", addr: "::ffff:0.0.0.0", dialStr: "[::ffff:0.0.0.0]:443"},
+		{name: "AWS ECS task metadata", addr: "169.254.170.2", dialStr: "169.254.170.2:80"},
+		{name: "AWS EKS pod identity", addr: "169.254.170.23", dialStr: "169.254.170.23:80"},
+		{name: "IPv6 link-local", addr: "fe80::1", dialStr: "[fe80::1]:443"},
+		{name: "NAT64 loopback", addr: "64:ff9b::127.0.0.1", dialStr: "[64:ff9b::127.0.0.1]:443"},
+		{name: "6to4 loopback", addr: "2002:7f00:0001::1", dialStr: "[2002:7f00:0001::1]:443"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.addr)
+			require.True(t, guard.IsDenied(ip))
+			require.True(t, IsDenyError(guard.CheckAddr(ip)))
+			require.True(t, IsDenyError(guard.DialControl("tcp", tc.dialStr, nil)))
+		})
+	}
+}
+
+func TestDialControl_AlwaysRefusesUnspecified(t *testing.T) {
+	customGuard, err := New([]string{"127.0.0.0/8"})
+	require.NoError(t, err)
+	emptyGuard, err := New(nil)
+	require.NoError(t, err)
+	var nilGuard *Guard
+
+	guards := []struct {
+		name  string
+		guard *Guard
+	}{
+		{name: "custom", guard: customGuard},
+		{name: "empty", guard: emptyGuard},
+		{name: "nil", guard: nilGuard},
+	}
+
+	addrs := []struct {
+		name    string
+		addr    string
+		dialStr string
+	}{
+		{name: "ipv4", addr: "0.0.0.0", dialStr: "0.0.0.0:80"},
+		{name: "ipv6", addr: "::", dialStr: "[::]:80"},
+		{name: "4in6", addr: "::ffff:0.0.0.0", dialStr: "[::ffff:0.0.0.0]:80"},
+	}
+
+	for _, g := range guards {
+		for _, a := range addrs {
+			t.Run(g.name+"/"+a.name, func(t *testing.T) {
+				err := g.guard.DialControl("tcp", a.dialStr, nil)
+				require.Error(t, err)
+				require.True(t, IsDenyError(err))
+
+				err = g.guard.CheckAddr(netip.MustParseAddr(a.addr))
+				require.Error(t, err)
+				require.True(t, IsDenyError(err))
+			})
+		}
+	}
+}
+
 func TestDialControl_EmptyGuardNoop(t *testing.T) {
 	g, err := New(nil)
 	require.NoError(t, err)

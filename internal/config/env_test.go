@@ -26,7 +26,7 @@ func TestLoadConfig_EnvOnly_Defaults(t *testing.T) {
 	require.Equal(t, ":443", cfg.Proxy.HTTPSListen)
 	require.Equal(t, "", cfg.Proxy.TunnelListen)
 	require.Equal(t, int64(1<<20), cfg.Proxy.MaxRequestBodyBytes)
-	require.Equal(t, int64(0), cfg.Proxy.MaxResponseBodyBytes)
+	require.Equal(t, int64(DefaultMaxResponseBodyBytes), cfg.Proxy.MaxResponseBodyBytes)
 	require.Equal(t, "/ca.pem", cfg.TLS.CACert)
 	require.Equal(t, "/ca-key.pem", cfg.TLS.CAKey)
 	require.Equal(t, 1000, cfg.TLS.CertCacheSize)

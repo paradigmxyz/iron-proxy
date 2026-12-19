@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 // Server serves health check and metrics endpoints.
@@ -19,8 +20,11 @@ func New(addr string, logger *slog.Logger) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
 		server: &http.Server{
-			Addr:    addr,
-			Handler: mux,
+			Addr:              addr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		},
 		logger: logger,
 	}
