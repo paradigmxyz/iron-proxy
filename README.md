@@ -333,7 +333,9 @@ Unmatched requests get a `403 Forbidden`.
 
 Domain patterns use glob matching: `*.example.com` matches any subdomain and
 `example.com` itself. Matching is ASCII case-insensitive; write
-internationalized domains in their punycode (`xn--`) form. Requests whose host
+internationalized domains in their punycode (`xn--`) form. Rules also accept
+optional `ports` (e.g. `ports: [443]`), `methods`, and `paths`; when `ports` is
+omitted, any port matches. Requests whose host
 is not plain ASCII or carries an IPv6 zone identifier, whose path contains `.`
 or `..` segments (including `..;` and `..\` forms), or whose request target is
 not origin-form or absolute-form are rejected with `400 Bad Request` before any
