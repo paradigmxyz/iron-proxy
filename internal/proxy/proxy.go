@@ -579,7 +579,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// Wrap request body for lazy buffering by transforms.
 	origReqBody := transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
 	r.Body = origReqBody
-	defer origReqBody.Close()
+	defer func() {
+		_ = origReqBody.Close() // best-effort cleanup of client request body
+	}()
 
 	// Snapshot MCP policy once per request so a hot-swap mid-request stays
 	// consistent. For POST requests targeting an MCP server, snapshot the
