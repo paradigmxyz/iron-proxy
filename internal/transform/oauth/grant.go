@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/zeebo/blake3"
 	"golang.org/x/oauth2"
@@ -18,6 +19,12 @@ import (
 	"github.com/ironsh/iron-proxy/internal/headers"
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
+
+// tokenEndpointTimeout bounds every HTTP exchange against the OAuth2 token
+// endpoint. Because the cached token source outlives any single request, its
+// context has no request deadline; this timeout keeps a stalled token endpoint
+// from wedging ReuseTokenSource's single-flight lock indefinitely.
+var tokenEndpointTimeout = 30 * time.Second
 
 // mint returns a cached or freshly minted access token for the entry.
 func (e *tokenEntry) mint(ctx context.Context) (string, error) {
@@ -61,11 +68,9 @@ func (e *tokenEntry) tokenSourceFor(ctx context.Context) (oauth2.TokenSource, er
 		return e.tokenSource, nil
 	}
 	// The token source is cached and refreshes during later requests, so it
-	// keeps this request's values but not its cancellation.
-	tsCtx := context.WithoutCancel(ctx)
-	if transform.OutboundDialer() != nil || len(headers) > 0 {
-		tsCtx = context.WithValue(tsCtx, oauth2.HTTPClient, newHeaderInjectingClient(headers))
-	}
+	// must not inherit the triggering request's context or cancellation.
+	// Per-exchange bounds are enforced by the HTTP client's timeout.
+	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, newTokenEndpointClient(headers))
 	ts, err := buildTokenSource(tsCtx, e.grant, vals, e.scopes, e.cfgEndpoint, e.audience)
 	if err != nil {
 		return nil, err
@@ -156,15 +161,22 @@ func (t *headerInjectingTransport) RoundTrip(req *http.Request) (*http.Response,
 	return t.base.RoundTrip(r)
 }
 
-func newHeaderInjectingClient(headers map[string]string) *http.Client {
+func newTokenEndpointClient(headers map[string]string) *http.Client {
 	base := http.DefaultTransport
 	if transform.OutboundDialer() != nil {
 		base = transform.NewOutboundTransport()
 	}
-	return &http.Client{Transport: &headerInjectingTransport{
-		headers: headers,
-		base:    base,
-	}}
+	var transport http.RoundTripper = base
+	if len(headers) > 0 {
+		transport = &headerInjectingTransport{
+			headers: headers,
+			base:    base,
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   tokenEndpointTimeout,
+	}
 }
 
 // buildTokenSource constructs an oauth2.TokenSource for one grant from its

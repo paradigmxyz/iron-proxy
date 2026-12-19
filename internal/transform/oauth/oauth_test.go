@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -521,10 +522,16 @@ tokens:
 // request's context is canceled, later refreshes must still reach the token
 // endpoint instead of failing with "context canceled".
 func TestRefreshAfterFirstRequestContextCanceled(t *testing.T) {
+	_, keyPEM := pemRSAKey(t)
 	sources := map[string]secrets.Source{
 		"RT":      &staticSource{name: "rt", value: "test-refresh-token"},
 		"CID":     &staticSource{name: "cid", value: "test-client-id"},
 		"CSECRET": &staticSource{name: "cs", value: "test-client-secret"},
+		"USER":    &staticSource{name: "u", value: "test-user"},
+		"PASS":    &staticSource{name: "p", value: "test-pass"},
+		"ISS":     &staticSource{name: "iss", value: "test-issuer"},
+		"SUB":     &staticSource{name: "sub", value: "test-subject"},
+		"KEY":     &staticSource{name: "key", value: keyPEM},
 		"TENANT":  &staticSource{name: "t", value: "acme"},
 	}
 	cases := []struct {
@@ -544,6 +551,23 @@ func TestRefreshAfterFirstRequestContextCanceled(t *testing.T) {
   - grant: client_credentials
     client_id:     {type: env, var: CID}
     client_secret: {type: env, var: CSECRET}`,
+		},
+		{
+			name: "password",
+			entry: `
+  - grant: password
+    username:  {type: env, var: USER}
+    password:  {type: env, var: PASS}
+    client_id: {type: env, var: CID}`,
+		},
+		{
+			name: "jwt_bearer",
+			entry: `
+  - grant: jwt_bearer
+    issuer:      {type: env, var: ISS}
+    subject:     {type: env, var: SUB}
+    private_key: {type: env, var: KEY}
+    audience:    "auth.example.com"`,
 		},
 		{
 			name: "client_credentials with token endpoint headers",
@@ -587,6 +611,44 @@ func TestRefreshAfterFirstRequestContextCanceled(t *testing.T) {
 			require.Equal(t, 2, srv.Calls(), "the expired token must be refreshed")
 		})
 	}
+}
+
+func TestTokenEndpointTimeout(t *testing.T) {
+	prev := tokenEndpointTimeout
+	tokenEndpointTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { tokenEndpointTimeout = prev })
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	// Cleanup runs LIFO: unblock handlers before srv.Close waits for them.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+	tctx := newContext()
+	start := time.Now()
+	res, err := o.TransformRequest(context.Background(), tctx, req)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second, "stalled token endpoint must time out promptly")
+	require.Equal(t, transform.ActionReject, res.Action)
+	require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+	require.Equal(t, "token_unavailable", tctx.DrainAnnotations()["rejected"])
 }
 
 func TestNoMatchingEntryPassesThrough(t *testing.T) {
