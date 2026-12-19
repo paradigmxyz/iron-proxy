@@ -571,16 +571,20 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	var replayBody []byte
 	replayable := false
-	responseRetryEnabled := p.responseRetryHandler != nil && responseRetryEligible(upstreamReq)
+	replayEligible := responseRetryEligible(upstreamReq)
+	responseRetryEnabled := p.responseRetryHandler != nil && replayEligible
 	// Buffer small bodies even without response retry so the transport can
 	// replay them when an HTTP/2 upstream refuses the stream (REFUSED_STREAM).
-	if responseRetryEligible(upstreamReq) {
+	if replayEligible {
 		upstreamReq.Body, replayBody, replayable, err = prepareReplayBody(
 			upstreamReq.Body,
 			upstreamReq.ContentLength,
 			bodyLimits.MaxRequestBodyBytes,
 		)
 		if err != nil {
+			if markIfClientCancel(r, err, result) {
+				return
+			}
 			result.Action = transform.ActionContinue
 			result.StatusCode = http.StatusBadGateway
 			result.Err = err
@@ -591,9 +595,13 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 			upstreamReq.ContentLength = int64(len(replayBody))
 			if len(replayBody) == 0 {
 				upstreamReq.Body = http.NoBody
-			}
-			upstreamReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(replayBody)), nil
+				upstreamReq.GetBody = func() (io.ReadCloser, error) {
+					return http.NoBody, nil
+				}
+			} else {
+				upstreamReq.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(replayBody)), nil
+				}
 			}
 		}
 	}
