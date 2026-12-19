@@ -15,6 +15,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/tenant"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -838,7 +839,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// MCP response wrapping: filter tools/list payloads and other JSON-RPC
 	// messages on streams from a matched MCP server. WrapResponseBody
 	// returns a *transform.BufferedBody (or the original body untouched)
-	// so the proxy's streamSSE/writeResponse paths can consume it directly.
+	// so the proxy's writeResponse path can consume it directly.
 	if mcpServer != nil && mcpPolicy != nil {
 		ct := finalResp.Header.Get("Content-Type")
 		wrapped, err := mcpPolicy.WrapResponseBody(mcpServer, ct, finalResp.Body, mcpTrace)
@@ -847,12 +848,6 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		} else if wrapped != nil {
 			finalResp.Body = wrapped
 		}
-	}
-
-	// SSE: stream with flushing
-	if isSSE(finalResp) {
-		p.streamSSE(w, finalResp)
-		return
 	}
 
 	p.writeResponse(w, finalResp)
@@ -1140,44 +1135,18 @@ func (p *Proxy) writeRefusedUpgrade(w http.ResponseWriter, r *http.Request, pl *
 	p.writeResponse(w, finalResp)
 }
 
-// isSSE detects a Server-Sent Events response.
-func isSSE(resp *http.Response) bool {
+// shouldFlush reports whether an unbuffered response should be flushed
+// incrementally to the client as chunks arrive.
+func shouldFlush(resp *http.Response) bool {
+	if resp.ContentLength == -1 {
+		return true
+	}
 	ct := resp.Header.Get("Content-Type")
-	return strings.HasPrefix(ct, "text/event-stream")
-}
-
-// streamSSE writes an SSE response with per-chunk flushing.
-func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-
-	reader := transform.RequireBufferedBody(resp.Body).StreamingReader()
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		if _, err := io.Copy(w, reader); err != nil {
-			p.logger.Warn("SSE copy error", slog.String("error", err.Error()))
-		}
-		return
+	if ct == "" {
+		return false
 	}
-
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := reader.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				p.logger.Warn("SSE write error", slog.String("error", writeErr.Error()))
-				break
-			}
-			flusher.Flush()
-		}
-		if readErr != nil {
-			if readErr != io.EOF {
-				p.logger.Warn("SSE read error", slog.String("error", readErr.Error()))
-			}
-			break
-		}
-	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	return err == nil && mediaType == "text/event-stream"
 }
 
 func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
@@ -1192,26 +1161,60 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
 		w.Header().Add("Trailer", name)
 	}
 	defer writeTrailers(w, resp)
-	if buf, ok := resp.Body.(*transform.BufferedBody); ok {
-		// If a transform buffered the response body, set Content-Length
-		// from the buffered data. Otherwise preserve the upstream header
-		// as-is so clients that require Content-Length (e.g. Docker)
-		// work correctly. A response with trailers stays chunked.
-		if n := buf.Len(); n >= 0 && len(resp.Trailer) == 0 {
-			w.Header().Set("Content-Length", strconv.FormatInt(int64(n), 10))
+
+	buf, ok := resp.Body.(*transform.BufferedBody)
+	if ok && buf.Len() >= 0 {
+		// A transform buffered the entire response body in memory. Set
+		// Content-Length from the buffered data (unless trailers require
+		// chunked encoding) and copy without per-chunk flushing.
+		if len(resp.Trailer) == 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(int64(buf.Len()), 10))
 		}
 		w.WriteHeader(resp.StatusCode)
 		if _, err := io.Copy(w, buf.StreamingReader()); err != nil {
 			p.logger.Warn("response body copy error", slog.String("error", err.Error()))
 		}
+		return
+	}
+
+	var reader io.Reader
+	if ok {
+		reader = buf.StreamingReader()
 	} else {
-		// Synthetic responses (e.g. reject) with plain bodies.
-		w.WriteHeader(resp.StatusCode)
-		if resp.Body != nil {
-			if _, err := io.Copy(w, resp.Body); err != nil {
-				p.logger.Warn("response body copy error", slog.String("error", err.Error()))
+		reader = resp.Body
+	}
+
+	w.WriteHeader(resp.StatusCode)
+	if reader == nil {
+		return
+	}
+
+	if shouldFlush(resp) {
+		if flusher, canFlush := w.(http.Flusher); canFlush {
+			flusher.Flush()
+			chunk := make([]byte, 32*1024)
+			for {
+				n, readErr := reader.Read(chunk)
+				if n > 0 {
+					if _, writeErr := w.Write(chunk[:n]); writeErr != nil {
+						p.logger.Warn("response body write error", slog.String("error", writeErr.Error()))
+						break
+					}
+					flusher.Flush()
+				}
+				if readErr != nil {
+					if readErr != io.EOF {
+						p.logger.Warn("response body read error", slog.String("error", readErr.Error()))
+					}
+					break
+				}
 			}
+			return
 		}
+	}
+
+	if _, err := io.Copy(w, reader); err != nil {
+		p.logger.Warn("response body copy error", slog.String("error", err.Error()))
 	}
 }
 

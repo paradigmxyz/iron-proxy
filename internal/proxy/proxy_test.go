@@ -37,6 +37,16 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
+type countingFlusher struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (w *countingFlusher) Flush() {
+	w.flushes++
+	w.ResponseRecorder.Flush()
+}
+
 func generateTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
 
@@ -647,6 +657,160 @@ func TestHTTPProxy_SSEStreaming(t *testing.T) {
 	require.Contains(t, string(body), "data: event1")
 	require.Contains(t, string(body), "data: event2")
 	require.Contains(t, string(body), "data: event3")
+}
+
+func TestShouldFlush(t *testing.T) {
+	cases := []struct {
+		name          string
+		contentLength int64
+		contentType   string
+		want          bool
+	}{
+		{name: "unknown length NDJSON", contentLength: -1, contentType: "application/x-ndjson", want: true},
+		{name: "unknown length Connect proto", contentLength: -1, contentType: "application/connect+proto", want: true},
+		{name: "unknown length gRPC", contentLength: -1, contentType: "application/grpc", want: true},
+		{name: "unknown length JSON", contentLength: -1, contentType: "application/json", want: true},
+		{name: "unknown length empty content type", contentLength: -1, contentType: "", want: true},
+		{name: "known length SSE with charset", contentLength: 10, contentType: "text/event-stream; charset=utf-8", want: true},
+		{name: "known length SSE uppercase", contentLength: 10, contentType: "TEXT/EVENT-STREAM", want: true},
+		{name: "known length JSON", contentLength: 10, contentType: "application/json", want: false},
+		{name: "zero length gRPC", contentLength: 0, contentType: "application/grpc", want: false},
+		{name: "known length malformed content type", contentLength: 10, contentType: "text/event-stream; =", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				ContentLength: tc.contentLength,
+				Header:        http.Header{"Content-Type": []string{tc.contentType}},
+			}
+			require.Equal(t, tc.want, shouldFlush(resp))
+		})
+	}
+}
+
+func TestWriteResponse(t *testing.T) {
+	p := &Proxy{logger: testLogger()}
+
+	t.Run("unbuffered streaming body flushes headers and each chunk with trailers", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1,
+			Header: http.Header{
+				"Content-Type":   []string{"application/connect+proto"},
+				"Content-Length": []string{"99"},
+			},
+			Body: transform.NewBufferedBody(io.NopCloser(io.MultiReader(
+				strings.NewReader("first"),
+				strings.NewReader("second"),
+			)), 0),
+			Trailer: http.Header{"Grpc-Status": []string{"0"}},
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "firstsecond", recorder.Body.String())
+		require.Equal(t, 3, recorder.flushes, "headers and each upstream chunk must be flushed")
+		require.Empty(t, recorder.Header().Get("Content-Length"))
+		require.Equal(t, "Grpc-Status", recorder.Header().Get("Trailer"))
+		require.Equal(t, "0", recorder.Header().Get(http.TrailerPrefix+"Grpc-Status"))
+	})
+
+	t.Run("unbuffered fixed-length body does not flush per chunk", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 11,
+			Header: http.Header{
+				"Content-Type":   []string{"application/json"},
+				"Content-Length": []string{"11"},
+			},
+			Body: transform.NewBufferedBody(io.NopCloser(io.MultiReader(
+				strings.NewReader("first"),
+				strings.NewReader("second"),
+			)), 0),
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "firstsecond", recorder.Body.String())
+		require.Equal(t, 0, recorder.flushes)
+		require.Equal(t, "11", recorder.Header().Get("Content-Length"))
+	})
+
+	t.Run("already-buffered body sets Content-Length and skips per-chunk flushing", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1,
+			Header:        http.Header{"Content-Type": []string{"application/x-ndjson"}},
+			Body:          transform.NewBufferedBodyFromBytes([]byte("buffered")),
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "buffered", recorder.Body.String())
+		require.Equal(t, 0, recorder.flushes)
+		require.Equal(t, "8", recorder.Header().Get("Content-Length"))
+	})
+
+	t.Run("already-buffered body with trailers omits Content-Length", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          transform.NewBufferedBodyFromBytes([]byte("buffered")),
+			Trailer:       http.Header{"X-Test": []string{"ok"}},
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "buffered", recorder.Body.String())
+		require.Equal(t, 0, recorder.flushes)
+		require.Empty(t, recorder.Header().Get("Content-Length"))
+		require.Equal(t, "X-Test", recorder.Header().Get("Trailer"))
+		require.Equal(t, "ok", recorder.Header().Get(http.TrailerPrefix+"X-Test"))
+	})
+
+	t.Run("plain non-BufferedBody with ContentLength -1 streams without panic", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: -1,
+			Header:        http.Header{"Content-Type": []string{"application/x-ndjson"}},
+			Body: io.NopCloser(io.MultiReader(
+				strings.NewReader("chunk1\n"),
+				strings.NewReader("chunk2\n"),
+			)),
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "chunk1\nchunk2\n", recorder.Body.String())
+		require.Equal(t, 3, recorder.flushes)
+	})
+
+	t.Run("nil body does not panic", func(t *testing.T) {
+		recorder := &countingFlusher{ResponseRecorder: httptest.NewRecorder()}
+		resp := &http.Response{
+			StatusCode:    http.StatusNoContent,
+			ContentLength: -1,
+			Header:        http.Header{},
+			Body:          nil,
+		}
+
+		p.writeResponse(recorder, resp)
+
+		require.Equal(t, http.StatusNoContent, recorder.Code)
+		require.Empty(t, recorder.Body.String())
+	})
 }
 
 func TestHTTPProxy_RequestContentLengthPreserved(t *testing.T) {

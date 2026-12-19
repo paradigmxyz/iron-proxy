@@ -1112,3 +1112,250 @@ func TestIntegration_RequestBodyBeyondLimitIsForwarded(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegration_LiveStreaming(t *testing.T) {
+	cases := []struct {
+		name              string
+		http2             bool
+		contentType       string
+		chunk1            string
+		chunk2            string
+		trailerKey        string
+		trailerVal        string
+		predeclareTrailer bool
+	}{
+		{
+			name:        "HTTP/1.1 NDJSON",
+			http2:       false,
+			contentType: "application/x-ndjson",
+			chunk1:      "{\"event\":\"open\"}\n",
+			chunk2:      "{\"event\":\"message\"}\n",
+		},
+		{
+			name:        "HTTP/2 NDJSON",
+			http2:       true,
+			contentType: "application/x-ndjson",
+			chunk1:      "{\"event\":\"open\"}\n",
+			chunk2:      "{\"event\":\"message\"}\n",
+		},
+		{
+			name:        "HTTP/1.1 Connect",
+			http2:       false,
+			contentType: "application/connect+proto",
+			chunk1:      "\x00\x00\x00\x00\x05hello",
+			chunk2:      "\x00\x00\x00\x00\x05world",
+		},
+		{
+			name:        "HTTP/2 Connect",
+			http2:       true,
+			contentType: "application/connect+proto",
+			chunk1:      "\x00\x00\x00\x00\x05hello",
+			chunk2:      "\x00\x00\x00\x00\x05world",
+		},
+		{
+			name:              "HTTP/1.1 gRPC with trailers",
+			http2:             false,
+			contentType:       "application/grpc",
+			chunk1:            "\x00\x00\x00\x00\x05frame",
+			chunk2:            "\x00\x00\x00\x00\x04done",
+			trailerKey:        "Grpc-Status",
+			trailerVal:        "0",
+			predeclareTrailer: true,
+		},
+		{
+			name:              "HTTP/2 gRPC with trailers",
+			http2:             true,
+			contentType:       "application/grpc",
+			chunk1:            "\x00\x00\x00\x00\x05frame",
+			chunk2:            "\x00\x00\x00\x00\x04done",
+			trailerKey:        "Grpc-Status",
+			trailerVal:        "0",
+			predeclareTrailer: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			releaseChunk2 := make(chan struct{})
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.trailerKey != "" && tc.predeclareTrailer {
+					w.Header().Set("Trailer", tc.trailerKey)
+				}
+				w.WriteHeader(http.StatusOK)
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					return
+				}
+				_, _ = io.WriteString(w, tc.chunk1) // test handler; client assertions catch short writes
+				flusher.Flush()
+
+				select {
+				case <-releaseChunk2:
+				case <-r.Context().Done():
+					return
+				}
+
+				_, _ = io.WriteString(w, tc.chunk2) // test handler; client assertions catch short writes
+				flusher.Flush()
+				if tc.trailerKey != "" {
+					if tc.predeclareTrailer {
+						w.Header().Set(tc.trailerKey, tc.trailerVal)
+					} else {
+						w.Header().Set(http.TrailerPrefix+tc.trailerKey, tc.trailerVal)
+					}
+				}
+			}))
+			upstream.EnableHTTP2 = true
+			upstream.StartTLS()
+			defer upstream.Close()
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			const fakeHost = "stream.example.com"
+			_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
+
+			var transport *http.Transport
+			if tc.http2 {
+				clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"h2"}}
+				protocols := new(http.Protocols)
+				protocols.SetHTTP2(true)
+				transport = &http.Transport{
+					Protocols:       protocols,
+					TLSClientConfig: clientTLSConfig,
+					DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
+					},
+				}
+			} else {
+				transport = &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"http/1.1"}},
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return (&net.Dialer{}).DialContext(ctx, "tcp", httpsAddr)
+					},
+				}
+			}
+			client := &http.Client{Transport: transport}
+			defer client.CloseIdleConnections()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+fakeHost+"/stream", nil)
+			require.NoError(t, err)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+
+			if tc.http2 {
+				require.Equal(t, 2, resp.ProtoMajor)
+			} else {
+				require.Equal(t, 1, resp.ProtoMajor)
+			}
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int64(-1), resp.ContentLength)
+
+			// Chunk 1 must arrive while upstream is still blocked on releaseChunk2.
+			gotChunk1 := make([]byte, len(tc.chunk1))
+			_, err = io.ReadFull(resp.Body, gotChunk1)
+			require.NoError(t, err)
+			require.Equal(t, tc.chunk1, string(gotChunk1))
+
+			close(releaseChunk2)
+
+			rest, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.chunk2, string(rest))
+
+			if tc.trailerKey != "" {
+				require.Equal(t, tc.trailerVal, resp.Trailer.Get(tc.trailerKey))
+			}
+		})
+	}
+}
+
+func TestIntegration_HTTP1StreamingWireTrailers(t *testing.T) {
+	const (
+		chunk1 = "first-line\n"
+		chunk2 = "second-line\n"
+	)
+	releaseChunk2 := make(chan struct{})
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Trailer", "X-Stream-Trailer")
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		_, _ = io.WriteString(w, chunk1) // test handler; client assertions catch short writes
+		flusher.Flush()
+
+		select {
+		case <-releaseChunk2:
+		case <-r.Context().Done():
+			return
+		}
+
+		_, _ = io.WriteString(w, chunk2) // test handler; client assertions catch short writes
+		flusher.Flush()
+		w.Header().Set("X-Stream-Trailer", "stream-done")
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const fakeHost = "wire-h1.example.com"
+	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
+
+	conn, err := tls.Dial("tcp", httpsAddr, &tls.Config{
+		RootCAs:    caPool,
+		ServerName: fakeHost,
+		NextProtos: []string{"http/1.1"},
+	})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	_, err = io.WriteString(conn, "GET /stream HTTP/1.1\r\nHost: "+fakeHost+"\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "HTTP/1.1 200 OK\r\n", statusLine)
+
+	headers := make(http.Header)
+	for {
+		line, err := br.ReadString('\n')
+		require.NoError(t, err)
+		if line == "\r\n" {
+			break
+		}
+		name, val, ok := strings.Cut(strings.TrimRight(line, "\r\n"), ":")
+		require.True(t, ok, "malformed header line %q", line)
+		headers.Add(strings.TrimSpace(name), strings.TrimSpace(val))
+	}
+
+	require.Equal(t, "chunked", headers.Get("Transfer-Encoding"))
+	require.Equal(t, "X-Stream-Trailer", headers.Get("Trailer"))
+	require.Empty(t, headers.Get("Content-Length"))
+
+	// First chunk must arrive on the wire while upstream is still blocked.
+	sizeLine, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("%x\r\n", len(chunk1)), sizeLine)
+
+	wireChunk1 := make([]byte, len(chunk1)+2)
+	_, err = io.ReadFull(br, wireChunk1)
+	require.NoError(t, err)
+	require.Equal(t, chunk1+"\r\n", string(wireChunk1))
+
+	close(releaseChunk2)
+
+	rest, err := io.ReadAll(br)
+	require.NoError(t, err)
+	wantRest := fmt.Sprintf("%x\r\n%s\r\n0\r\nX-Stream-Trailer: stream-done\r\n\r\n", len(chunk2), chunk2)
+	require.Equal(t, wantRest, string(rest))
+}
