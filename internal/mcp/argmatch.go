@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -121,26 +123,42 @@ func resolvePath(root any, segments []string) (any, bool) {
 	return cur, true
 }
 
-// normalizeJSONScalar coerces YAML-decoded scalars into their JSON-decoded
-// equivalents so equality checks are consistent: YAML decodes 5 as int, JSON
-// decodes 5 as float64, and YAML decodes "5" as string. We coerce numeric
-// types to float64 to match encoding/json's default decoding.
+// maxExactFloat64Int is 2^53, the largest integer magnitude up to which every
+// integer has an exact float64 representation.
+const maxExactFloat64Int = 1 << 53
+
+// normalizeJSONScalar normalizes Go and JSON numeric scalars into int64,
+// uint64, or float64 without routing large integers through float64.
 func normalizeJSONScalar(v any) any {
 	switch x := v.(type) {
 	case int:
-		return float64(x)
+		return int64(x)
 	case int32:
-		return float64(x)
+		return int64(x)
 	case int64:
-		return float64(x)
+		return x
 	case uint:
-		return float64(x)
+		return uint64(x)
 	case uint32:
-		return float64(x)
+		return uint64(x)
 	case uint64:
-		return float64(x)
+		return x
 	case float32:
 		return float64(x)
+	case float64:
+		return x
+	case json.Number:
+		s := string(x)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return i
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return u
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return f
+		}
+		return x
 	}
 	return v
 }
@@ -148,5 +166,57 @@ func normalizeJSONScalar(v any) any {
 func jsonScalarEquals(a, b any) bool {
 	a = normalizeJSONScalar(a)
 	b = normalizeJSONScalar(b)
+	switch av := a.(type) {
+	case int64:
+		switch bv := b.(type) {
+		case int64:
+			return av == bv
+		case uint64:
+			return av >= 0 && uint64(av) == bv
+		case float64:
+			return int64EqualsFloat64(av, bv)
+		}
+		return false
+	case uint64:
+		switch bv := b.(type) {
+		case uint64:
+			return av == bv
+		case int64:
+			return bv >= 0 && av == uint64(bv)
+		case float64:
+			return uint64EqualsFloat64(av, bv)
+		}
+		return false
+	case float64:
+		switch bv := b.(type) {
+		case float64:
+			return av == bv
+		case int64:
+			return int64EqualsFloat64(bv, av)
+		case uint64:
+			return uint64EqualsFloat64(bv, av)
+		}
+		return false
+	}
 	return a == b
+}
+
+func int64EqualsFloat64(i int64, f float64) bool {
+	if i < -maxExactFloat64Int || i > maxExactFloat64Int {
+		return false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return false
+	}
+	return f >= -maxExactFloat64Int && f <= maxExactFloat64Int && int64(f) == i
+}
+
+func uint64EqualsFloat64(u uint64, f float64) bool {
+	if u > maxExactFloat64Int {
+		return false
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return false
+	}
+	return f >= 0 && f <= maxExactFloat64Int && uint64(f) == u
 }

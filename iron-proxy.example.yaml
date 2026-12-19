@@ -225,6 +225,34 @@ transforms:
         #   rules:
         #     - host: "api.example.com"
 
+        # Replace mode with Google Cloud Secret Manager (service account keyfile):
+        # - source:
+        #     type: gcp_sm
+        #     project: "my-gcp-project"
+        #     secret: "my-api-key"
+        #     version: "latest"                        # optional, defaults to "latest"
+        #     keyfile_path: "/etc/iron-proxy/sa.json"  # or nested keyfile: { type: env, var: ... }
+        #     json_key: "api_key"                      # optional, extract a field from a JSON secret
+        #     ttl: "15m"                               # optional, re-fetch interval; 0 = no refresh
+        #   replace:
+        #     proxy_value: "proxy-token-gcp-sa"
+        #     match_headers: ["Authorization"]
+        #   rules:
+        #     - host: "api.example.com"
+
+        # Replace mode with Google Cloud Secret Manager (Workload Identity / ADC):
+        # - source:
+        #     type: gcp_sm
+        #     secret: "projects/my-gcp-project/secrets/my-api-key/versions/latest"
+        #     credentials_provider:
+        #       type: workload_identity                # optional; ADC is the default
+        #     ttl: "15m"
+        #   replace:
+        #     proxy_value: "proxy-token-gcp-wi"
+        #     match_headers: ["Authorization"]
+        #   rules:
+        #     - host: "api.example.com"
+
         # Replace mode with 1Password (service account token auth). The token
         # is read from the OP_SERVICE_ACCOUNT_TOKEN env var. secret_ref uses
         # 1Password's secret reference syntax.
@@ -302,12 +330,17 @@ transforms:
   # Federation, etc.) and the agent never sees them. The agent SDK can run
   # with any stub credentials: gcp_auth stubs the OAuth2 token endpoint and
   # the metadata server, then injects the real bearer token on outbound
-  # requests. The subject field is rejected with this provider because
-  # metadata-server credentials cannot perform domain-wide delegation.
+  # requests. Set impersonate_service_account to mint short-lived access
+  # tokens for another service account via the IAM Credentials API (requires
+  # roles/iam.serviceAccountTokenCreator on the target service account).
+  # The subject field is rejected with this provider because metadata-server
+  # credentials cannot perform domain-wide delegation.
   # - name: gcp_auth
   #   config:
   #     credentials_provider:
   #       type: workload_identity
+  #       # Optional: impersonate a target service account via IAM Credentials API.
+  #       # impersonate_service_account: "prowler@my-project.iam.gserviceaccount.com"
   #     scopes:
   #       - "https://www.googleapis.com/auth/cloud-platform"
   #     rules:
@@ -699,8 +732,13 @@ transforms:
 # inside CTEs, subqueries, function arguments, etc.:
 #  - SET ROLE / RESET ROLE / SET SESSION AUTHORIZATION / RESET SESSION
 #    AUTHORIZATION — direct GUC mutation.
-#  - SELECT set_config('role', ...), SELECT pg_catalog.set_config(...) and
-#    the same for 'session_authorization' — function-call bypasses.
+#  - All calls to set_config, including schema-qualified and parameterized
+#    forms. Dynamic targets cannot be proven safe when the query is parsed.
+#  - The legacy wire-level FunctionCall protocol, which invokes functions by
+#    OID without carrying SQL text the proxy can inspect.
+#  - Function and procedure definitions whose bodies cannot be inspected.
+#    LANGUAGE sql and static LANGUAGE plpgsql bodies are parsed recursively;
+#    dynamic PL/pgSQL and unsupported languages are rejected.
 #  - DO $$ ... $$ blocks — the plpgsql body is opaque to the SQL parser, so
 #    we reject rather than risk an embedded role change.
 #  - Multi-statement Simple Queries — kept as a single-statement guard.
@@ -708,11 +746,11 @@ transforms:
 # Cannot be caught at the wire (defend at the database with role/grant config):
 #  - User-defined SECURITY DEFINER functions that elevate internally.
 #  - Dynamic SQL via plpgsql EXECUTE with a non-literal argument.
-#  - Functions that wrap set_config under a different name.
+#  - Calls to pre-existing functions that wrap set_config under another name.
 #
 # Limitations: client→proxy TLS is not supported (SSLRequest is refused);
-# CancelRequest is not forwarded; one shared client credential per route
-# (no per-user).
+# CancelRequest is not forwarded; frontend messages are limited to 16 MiB;
+# one shared client credential per route (no per-user).
 #
 # The proxy runs a single postgres listener: the postgres key is one object
 # with a bind address and a list of upstreams. A single listen address serves
@@ -744,11 +782,12 @@ transforms:
 #       # client issues runs as this role on the upstream database.
 #       role: tenant_role
 #       # Optional session variables (GUCs) the proxy SETs at session start,
-#       # before the SET ROLE. The proxy also pins these: a client may not SET,
-#       # RESET, or set_config them afterwards (nor RESET ALL / DISCARD ALL), so
-#       # a setting used as a security boundary (e.g. an RLS key) can't be
-#       # overridden. Names must be bare or dotted GUC identifiers; role and
-#       # session_authorization are reserved (use role above).
+#       # before the SET ROLE. The proxy also pins these: a client may not SET
+#       # or RESET them afterwards (nor RESET ALL / DISCARD ALL), so a setting
+#       # used as a security boundary (e.g. an RLS key) can't be overridden.
+#       # All set_config calls are blocked. Names must be bare or dotted GUC
+#       # identifiers; role and session_authorization are reserved (use role
+#       # above).
 #       settings:
 #         - name: app.tenant_id
 #           value: centaur

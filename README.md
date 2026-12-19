@@ -48,7 +48,22 @@ Single binary. Single YAML config.
 - **PostgreSQL MITM proxy.** Optional listener that authenticates clients
   against proxy-managed credentials, injects `SET ROLE` on the upstream
   session, and rejects client attempts to mutate the role (`SET ROLE`,
-  `set_config('role', ...)`, DO blocks, etc.) via a SQL AST walk. Pairs with
+  any `set_config` call, XML mapping and text-search functions that may run
+  SQL outside the inspected statement, `tablefunc`, `dblink`, `pg_background`,
+  and `pg_cron` SQL entry points, DO blocks, unsafe function definitions,
+  definitions that bind functions as callbacks
+  such as `CREATE AGGREGATE`, etc.) via a
+  SQL AST walk. SQL and PL/pgSQL routine bodies are inspected recursively;
+  dynamic PL/pgSQL and unsupported routine languages are rejected. As defense
+  in depth, revoke `EXECUTE` on `pg_catalog.set_config` and unneeded
+  `TEMPORARY` / `CREATE` privileges from the injected role (e.g. from
+  `PUBLIC`), granting `set_config` back only to the login user that the proxy
+  uses for session setup. The proxy always pins `standard_conforming_strings=on`
+  and `client_encoding=UTF8` on the upstream session and rejects client
+  attempts to change them, so its SQL parser and the server agree on how
+  statements are tokenized. Statements the bundled parser (PostgreSQL 17
+  grammar) cannot parse are rejected, so the upstream server's major version
+  must not be newer than PostgreSQL 17. Pairs with
   PostgreSQL row-level security to give per-tenant data isolation when the
   application connects as a shared service-account user. **Requires
   PgBouncer (if used) to run in `pool_mode = session`** — transaction or
@@ -300,7 +315,7 @@ Set `IRON_RESPONSE_RETRY_HANDLER_URL`,
 `IRON_RESPONSE_RETRY_COMPLETE_URL`, `IRON_RESPONSE_RETRY_HANDLER_TOKEN`,
 `IRON_RESPONSE_RETRY_HANDLER_SANDBOX_ID`, and a comma-separated
 `IRON_RESPONSE_RETRY_STATUSES` list to enable externally authorized response
-retries. The authorization handler receives the exact authority, method,
+retries. The authorization handler receives the exact upstream scheme, authority, method,
 path/query, replayability, response status and headers, trace context, and
 sandbox identity. It may return request headers plus an attempt ID for one
 exact replay. The completion handler then receives the replay status and
@@ -330,7 +345,14 @@ Default-deny. Requests must match at least one domain glob or CIDR to proceed.
 Unmatched requests get a `403 Forbidden`.
 
 Domain patterns use glob matching: `*.example.com` matches any subdomain and
-`example.com` itself.
+`example.com` itself. Matching is ASCII case-insensitive; write
+internationalized domains in their punycode (`xn--`) form. Rules also accept
+optional `ports` (e.g. `ports: [443]`), `methods`, and `paths`; when `ports` is
+omitted, any port matches. Requests whose host
+is not plain ASCII or carries an IPv6 zone identifier, whose path contains `.`
+or `..` segments (including `..;` and `..\` forms), or whose request target is
+not origin-form or absolute-form are rejected with `400 Bad Request` before any
+transform runs.
 
 **Warn mode:** Set `warn: true` to observe what the allowlist would block without
 actually enforcing it. Requests that would be rejected are allowed through but
@@ -453,7 +475,7 @@ The sandbox never holds real credentials. Instead:
 
 1. Configure iron-proxy with the real secret source: environment variables, a
    file on disk, AWS Secrets Manager, AWS Systems Manager Parameter Store,
-   1Password (service account), or 1Password Connect.
+   Vault KV, 1Password (service account), or 1Password Connect.
 2. Give the sandbox a proxy token (e.g., `proxy-openai-abc123`).
 3. Configure the `secrets` transform to map proxy tokens to those sources.
 
@@ -476,9 +498,51 @@ values before forwarding upstream. You control where it looks:
 - **`require`:** when `true`, requests to a matching host that do **not** contain
   the proxy token are rejected with 403. This prevents a compromised workload
   from bypassing the secret-swap mechanism with alternative credentials. Default: `false`.
+  The one exception is the synthetic CONNECT the proxy evaluates before opening
+  a MITM tunnel. That request never carries the proxy token, so `require` lets
+  it pass and does not resolve the secret for it. Every request inside the
+  tunnel is checked again and is still rejected without the token. In `sni-only`
+  mode nothing inside the tunnel is inspected, so that CONNECT stays rejected.
 - **`hosts`:** restrict swapping to specific domains or CIDRs.
 
 Query parameters are always scanned.
+
+**Keeping secrets off plain HTTP.** Plain HTTP can reach a transform: the HTTP
+listener always starts, and the tunnel listener accepts absolute-form
+`http://` requests. Without a guard, a matching plain-HTTP request gets the
+real secret and sends it upstream in clear text. Set `require_tls: true` on a
+rule to make it match only requests that arrived inside TLS (MITM'd or direct
+HTTPS). A plain-HTTP request then keeps its proxy token:
+
+```yaml
+- name: secrets
+  config:
+    secrets:
+      - source: {type: env, var: OPENAI_API_KEY}
+        replace:
+          proxy_value: proxy-openai-abc123
+          match_headers: [Authorization]
+        rules:
+          - host: api.openai.com
+            require_tls: true
+```
+
+`require_tls` defaults to `false`. It is accepted only by the credential
+injectors, where a rule not matching means no credential is added: `secrets`,
+`aws_auth`, `gcp_auth`, `gcp_id_token`, `oauth_token`, and `hmac_sign`.
+`gcp_auth` with no `rules` applies to every request, so it has no rule to set
+`require_tls` on.
+
+`require_tls` does not combine with `require: true`. A plain-HTTP request does
+not match the rule, so `require` does not apply to it either: the request is
+forwarded even without the proxy token.
+
+Everywhere else it is a config error. On a rule that enforces a policy
+(`judge`, `header_allowlist`, `grpc`, `body_capture`, `annotate`, MCP policy),
+plain-HTTP requests would stop matching and skip the policy. On `allowlist`,
+the tunnel's `CONNECT` preflight is not TLS either, so the host would become
+unreachable through the tunnel listener. On MCP gateway routes, a request that
+does not match is sent to its original host instead of the route upstream.
 
 Secret sources:
 
@@ -496,6 +560,26 @@ Secret sources:
   `region`, `with_decryption`, `ttl`, and `failure_ttl` are supported.
   `with_decryption` defaults to `true`, which is the expected setting for
   `SecureString` parameters.
+- **`gcp_sm`:** reads a secret version from Google Cloud Secret Manager. Specify
+  either a full resource name in `secret` (such as
+  `projects/my-project/secrets/my-secret/versions/latest`,
+  `projects/my-project/secrets/my-secret`, or a regional resource name
+  `projects/my-project/locations/us-central1/secrets/my-secret/versions/latest`)
+  or `project` + `secret` (with optional `location` for regional secrets and
+  optional `version`, defaulting to `latest`). Authenticate using a service
+  account JSON keyfile (`keyfile_path` or a nested `keyfile` secret source) or
+  Workload Identity / Application Default Credentials
+  (`credentials_provider: { type: workload_identity }`, which is also the
+  default when no credential option is set). Optional `ttl` and `failure_ttl`
+  are supported.
+- **`vault_kv`:** reads the secret map at `path` from the Vault KV engine mounted
+  at `mount`. `kv_version` may be `1` or `2` and defaults to `2`. The map is
+  returned as JSON; set `json_key` to select one top-level string field. The
+  official Vault client reads its address, token, namespace, TLS, and proxy
+  settings from standard `VAULT_*` environment variables such as `VAULT_ADDR`,
+  `VAULT_TOKEN`, `VAULT_NAMESPACE`, and `VAULT_CACERT`. Optional `ttl` and
+  `failure_ttl` are supported. This source handles static KV data only; dynamic
+  secrets with renewable leases are not supported.
 - **`1password`:** resolves `secret_ref` (an `op://vault/item/[section/]field`
   reference) using a 1Password service account token. The token is read from
   `OP_SERVICE_ACCOUNT_TOKEN`. Optional `ttl` and `failure_ttl` are supported.
@@ -503,15 +587,43 @@ Secret sources:
   `secret_ref` against a self-hosted 1Password Connect server. The server URL
   is read from `OP_CONNECT_HOST` and the API token from `OP_CONNECT_TOKEN`.
   Optional `ttl` and `failure_ttl` are supported.
+- **`tenant_token`:** returns the verified tenant token attached to the current
+  request in tenancy mode. It is only meaningful in tenancy mode: outside it,
+  or on a request that carries no token, the source is unavailable, so
+  `require: true` rejects and `require: false` skips. The value is never cached
+  because each request presents its own token. `json_key` is not supported.
 
-Every source also accepts an optional `json_key`. When set, the resolved value
-is parsed as a JSON object and the single top-level string field at that key is
-extracted. Use it to pull one field out of a JSON secret.
+Region values in `aws_sm`, `aws_ssm`, and the `aws_auth` transform's
+`credentials_provider` must be valid AWS region names such as `us-east-1`;
+this validation applies in all modes.
+
+Every source except `tenant_token` also accepts an optional `json_key`. When
+set, the resolved value is parsed as a JSON object and the single top-level
+string field at that key is extracted. Use it to pull one field out of a JSON
+secret.
 
 `ttl` controls how long a successfully fetched value is cached before refresh
 (empty caches forever). `failure_ttl` controls how long a fetch error is
 cached before retrying; it defaults to 1m and is independent of `ttl`, so a
 long success TTL does not delay recovery from a transient backend outage.
+
+For example, to select `api_key` from a KV v2 secret stored at
+`secret/services/openai`:
+
+```yaml
+source:
+  type: vault_kv
+  mount: secret
+  path: services/openai
+  json_key: api_key
+  ttl: 5m
+  failure_ttl: 15s
+```
+
+For production machine authentication, run Vault Agent or Vault Proxy with
+auto-auth and point the Vault client environment at its local listener. This
+keeps AppRole, Kubernetes, or cloud authentication and token renewal outside
+iron-proxy.
 
   > **Note:** a bug in `onepassword-sdk-go` breaks builds with `CGO_ENABLED=0`,
   > so iron-proxy pins a [fork](https://github.com/ironsh/onepassword-sdk-go)
@@ -700,7 +812,9 @@ All protocols go through the same transform pipeline as regular HTTP/HTTPS
 requests. Absolute-form HTTP requests are handled by the normal HTTP proxy
 path. For CONNECT and SOCKS5, the proxy evaluates a synthetic CONNECT request
 against your allowlist and secrets transforms, so tunnel connections are
-subject to the same default-deny policy.
+subject to the same default-deny policy. The allowlist checks this synthetic
+CONNECT against hosts, CIDRs, and ports only. Method and path restrictions of a
+rule apply to the requests inside the tunnel.
 
 After the CONNECT or SOCKS5 handshake, the proxy peeks at the first byte to
 detect the inner protocol:
@@ -1062,11 +1176,205 @@ metrics:
   listen: "127.0.0.1:9090"
 ```
 
+## Tenancy mode
+
+Tenancy mode runs one proxy for many tenants. Each tenant presents a tenant
+token minted by the control plane's API, and iron-proxy runs its traffic
+through the config the control plane returns for that token. The proxy does
+not decide what a tenant may do; it verifies the token and applies the config
+the control plane supplies for it.
+
+Tenancy requires the tunnel listener and MITM TLS. It refuses to start if the
+Postgres or SSH listener is configured, or alongside control-plane managed mode
+(`IRON_PROXY_TOKEN`). Enable it in the config:
+
+```yaml
+tenancy:
+  enabled: true
+  token:
+    issuer: "https://api.iron.sh" # Required `iss` claim
+    audience: "iron-proxy" # Required `aud` claim
+  config:
+    url: "https://control-plane.example/tenant-config" # Required
+    fresh_for: 1m # Default: 1m
+    stale_for: 10m # Default: 10m; must be at least fresh_for
+```
+
+`tenancy.config.url` may use `http` for an in-cluster control plane. Both the
+proxy's control-plane token and the tenant token travel on that hop, so prefer
+`https` or a private network; over plain `http` they are sent in cleartext.
+
+The Ed25519 public keys that verify tenant tokens come from
+`IRON_TENANT_PUBLIC_KEYS`, never the config file. The value is one or more
+SPKI PEM `PUBLIC KEY` blocks; more than one key allows rotation.
+`IRON_TENANCY_ENABLED`, `IRON_TENANCY_TOKEN_ISSUER`,
+`IRON_TENANCY_TOKEN_AUDIENCE`, and `IRON_TENANCY_CONFIG_URL` override the
+corresponding config fields. The proxy authenticates to the config endpoint
+with the credential in `IRON_TENANCY_CONTROL_PLANE_TOKEN`, which is required
+when tenancy is enabled.
+
+A tenant's pipeline runs the YAML `transforms` first, then the tenant's own
+config, so proxy-wide transforms apply to every tenant.
+
+### CONNECT contract
+
+A tenant opens a tunnel through the tunnel listener with
+`Proxy-Authorization: Bearer <tenant token>` on the CONNECT:
+
+```bash
+curl -x http://172.20.0.2:8080 \
+  -H "Proxy-Authorization: Bearer $TENANT_TOKEN" \
+  --cacert /certs/ca.crt \
+  https://httpbin.org/get
+```
+
+A token is an EdDSA/Ed25519 JWT. It must carry the configured `iss` and `aud`,
+a non-empty `sub`, and an `exp`; `nbf` and `iat` are checked when present.
+Claims are checked with 30 seconds of clock-skew leeway. The token must expire
+no more than 24 hours ahead (plus that leeway), and any `exp`, `nbf`, or `iat`
+that is negative, non-finite, or beyond the proxy's accepted range is refused.
+
+The token establishes the tunnel. Every request inside it resolves its tenant
+again, so a refresh after `fresh_for` and a control-plane refusal both take
+effect on the tunnel's next request. Token expiry is checked on each request
+as well. Long-lived streams already in progress (WebSocket, SSE) are not cut.
+Absolute-form `http://` requests on the tunnel listener are authenticated
+individually, and `Proxy-Authorization` is removed before any transform sees
+the request in both cases. SOCKS5 is refused during method negotiation because
+it has no place for a bearer token, and that refusal is audited. The plain
+HTTP and HTTPS listeners refuse every request because it did not arrive
+through a tenant's tunnel.
+
+Refusals carry `X-Iron-Proxy-Error`:
+
+| Status | `X-Iron-Proxy-Error`      | Meaning                                                        |
+| ------ | ------------------------- | -------------------------------------------------------------- |
+| 407    | `tenant_token_required`   | No `Bearer` tenant token was presented.                        |
+| 407    | `tenant_token_invalid`    | The token failed signature or claim checks.                    |
+| 403    | `tenant_refused`          | The control plane answered with 403 or 404 for this tenant.    |
+| 503    | `tenant_config_unavailable` | No usable config, and the control plane could not supply one. |
+| 401    | `tenant_token_expired`    | The tunnel's token expired; later inner requests are refused.  |
+
+407 responses include `Proxy-Authenticate: Bearer realm="iron-proxy"`. Requests
+refused before a tenant is bound, including those on the plain listeners, are
+audited as tenancy rejections without a tenant subject.
+
+### Control-plane contract
+
+The proxy fetches a tenant's config by calling `tenancy.config.url`
+authenticated as the proxy, with the tenant token in `X-Iron-Tenant-Token`
+selecting whose config to return. The body is the same as a managed proxy's
+sync request:
+
+```http
+POST <tenancy.config.url>
+Authorization: Bearer <IRON_TENANCY_CONTROL_PLANE_TOKEN>
+X-Iron-Tenant-Token: <tenant token>
+Content-Type: application/json
+
+{"config_hash": "<last known hash, or empty on the first fetch>"}
+```
+
+A tenant token alone must never fetch a config, because it is held by
+less-trusted components. The proxy credential proves the caller is the tenancy
+proxy; the tenant token only selects whose config comes back.
+
+A 200 response carries the current `config_hash` and either the full config or
+only the hash when nothing changed:
+
+```json
+{
+  "config_hash": "sha256:...",
+  "rules": [],
+  "secrets": [],
+  "transforms": []
+}
+```
+
+`rules`, `secrets`, and `transforms` have the same shape as the control plane's
+`/api/v1/proxy/sync` response. A hash-only response is accepted only for a
+`config_hash` that token was already served; any other hash-only answer is
+treated as a failure.
+
+- **401:** the control plane refused the proxy's credential. This is an
+  availability failure, not a statement about the tenant: keep serving the
+  last good config while it is younger than `stale_for`, otherwise answer 503.
+- **403 or 404:** the tenant is refused and its cached config is evicted.
+- **Any other failure** (other status, timeout, invalid body, or a pipeline
+  that fails to build): keep serving the last good config while it is younger
+  than `stale_for`; otherwise answer 503.
+
+Refusals (403/404) and failures that leave a token with no usable config are
+remembered for the negative-cache window and then retried. A pipeline that
+fails to build is logged with its `config_hash` but not the error text, which
+can quote config values.
+
+### Caching
+
+Configs are cached per token, and pipelines are keyed by a digest the proxy
+computes over the `rules`, `secrets`, and `transforms` it received, so every
+token served byte-identical config shares one pipeline. The control plane's
+`config_hash` is used only for conditional refreshes; it never selects a
+pipeline. The first request for a token fetches its config; requests within
+`fresh_for` reuse it. After that, the next request refreshes it conditionally
+with `config_hash` while concurrent requests continue using the current
+pipeline. Only one fetch runs per token at a time.
+
+Idle tokens and unused pipelines are evicted after 15 minutes, expired tokens
+are pruned, and the cache holds at most 10,000 tokens. When a fetch fails and
+the token has no usable config to fall back on, the failure — including a
+control-plane refusal or a pipeline that fails to build — is remembered for
+five seconds so a failing control plane is not hammered. Control-plane
+responses are capped at 16 MiB.
+
+### Restrictions and the tenant token source
+
+Tenant configs are restricted before their pipeline is built. Only the
+credential transforms — `oauth_token`, `gcp_auth`, `gcp_id_token`, `aws_auth`,
+and `hmac_sign` — may appear in `transforms`; every other transform is dropped
+with a logged reason, so a tenant's allowlist comes only from its `rules`. A
+`secrets` entry's source type, and any `type` anywhere in a kept transform's
+config, must be one of `control_plane`, `tenant_token`, `1password`,
+`1password_connect`, `aws_sm`, or `aws_ssm`; the only credentials provider
+tenants may use is `workload_identity`. Any other type — `env`, `file`,
+`vault_kv`, judge providers, or a type added later — is dropped, as is any
+transform config with a GCP `keyfile_path` or `impersonate_service_account`. For `oauth_token`, only the
+offending token entries are dropped. Checks read exact keys, and kept entries
+are re-encoded from what was checked, so duplicate or case-variant keys cannot
+slip a different source past the check.
+
+In tenancy mode the guarded outbound dialer is installed for transforms and
+secret sources, because tenant configs choose those destinations. Their own
+calls — OAuth and GCP token endpoints, AWS STS, Secrets Manager and SSM, Vault,
+1Password Connect, judge LLM providers, and the gRPC transform — dial directly
+through the same `proxy.upstream_deny_cidrs` guard as upstream requests. These
+dialer-backed calls do not use environment proxies, since a proxy would hide
+the real destination from the guard. The default deny list includes the cloud
+instance metadata addresses, so EC2 IMDS credentials are unavailable to a
+tenant `workload_identity` provider, and `aws_sm`/`aws_ssm` (which use the same
+default credential chain) cannot fall back to them. IRSA still works because
+its STS call is an ordinary public endpoint through the guard. EKS Pod Identity
+still works because the AWS SDK fetches its local agent credentials with its
+own client, which the guard does not cover. GKE's metadata path likewise uses
+ADC's own metadata client, which the guard does not cover. The 1Password
+service-account SDK cannot be guarded either. Other modes keep their existing
+direct dialers.
+
+The `tenant_token` secret source returns the verified token attached to the
+current request. It is only available in tenancy mode on a request that
+carries a token, and its value is never cached; `json_key` is not supported.
+
+### Audit
+
+Requests served in tenancy mode add a `tenant` group to the JSON and OTEL
+audit records with the token's `sub` and, when present, `jti`. The raw token is
+never logged.
+
 ## iron.sh
 
-Need Vault/KMS secret backends, a Kubernetes operator, or centralized policy
-management? [iron.sh](https://iron.sh) builds on iron-proxy with enterprise
-features for teams running this at scale.
+Need dynamic Vault secret engines, KMS backends, a Kubernetes operator, or
+centralized policy management? [iron.sh](https://iron.sh) builds on iron-proxy
+with enterprise features for teams running this at scale.
 
 ## Verify release signatures
 
@@ -1098,3 +1406,10 @@ To verify a specific binary against the signed checksum list (example: `iron-pro
 ```bash
 shasum -a 256 iron-proxy-linux-amd64 | grep -F "$(grep -F 'iron-proxy-linux-amd64' checksums.txt | awk '{print $1}')"
 ```
+
+### SSH credential proxy (local development)
+
+The opt-in [SSH listener](internal/sshproxy/README.md) maps a sandbox's disposable identity
+onto a separately held upstream key. It supports non-interactive
+exec, SFTP, and wstunnel v11 WSS endpoints, with pinned SSH host identities and
+renewable authorization leases. HTTP and SSH share one executable and process.

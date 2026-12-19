@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -517,6 +518,378 @@ tokens:
 	require.Equal(t, 1, srv.Calls(), "concurrent requests must single-flight the exchange")
 }
 
+// The cached token source outlives the request that built it. Once that
+// request's context is canceled, later refreshes must still reach the token
+// endpoint instead of failing with "context canceled".
+func TestRefreshAfterFirstRequestContextCanceled(t *testing.T) {
+	_, keyPEM := pemRSAKey(t)
+	sources := map[string]secrets.Source{
+		"RT":      &staticSource{name: "rt", value: "test-refresh-token"},
+		"CID":     &staticSource{name: "cid", value: "test-client-id"},
+		"CSECRET": &staticSource{name: "cs", value: "test-client-secret"},
+		"USER":    &staticSource{name: "u", value: "test-user"},
+		"PASS":    &staticSource{name: "p", value: "test-pass"},
+		"ISS":     &staticSource{name: "iss", value: "test-issuer"},
+		"SUB":     &staticSource{name: "sub", value: "test-subject"},
+		"KEY":     &staticSource{name: "key", value: keyPEM},
+		"TENANT":  &staticSource{name: "t", value: "acme"},
+	}
+	cases := []struct {
+		name  string
+		entry string
+	}{
+		{
+			name: "refresh_token",
+			entry: `
+  - grant: refresh_token
+    refresh_token: {type: env, var: RT}
+    client_id:     {type: env, var: CID}`,
+		},
+		{
+			name: "client_credentials",
+			entry: `
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}`,
+		},
+		{
+			name: "password",
+			entry: `
+  - grant: password
+    username:  {type: env, var: USER}
+    password:  {type: env, var: PASS}
+    client_id: {type: env, var: CID}`,
+		},
+		{
+			name: "jwt_bearer",
+			entry: `
+  - grant: jwt_bearer
+    issuer:      {type: env, var: ISS}
+    subject:     {type: env, var: SUB}
+    private_key: {type: env, var: KEY}
+    audience:    "auth.example.com"`,
+		},
+		{
+			name: "client_credentials with token endpoint headers",
+			entry: `
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint_headers:
+      x-tenant: {type: env, var: TENANT}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// expires_in 1 is inside oauth2's 10s expiry delta, so every request refreshes.
+			srv := newTokenServer(t, func(url.Values) (int, map[string]any) {
+				return http.StatusOK, map[string]any{
+					"access_token": "minted-token",
+					"token_type":   "Bearer",
+					"expires_in":   1,
+				}
+			})
+			o := buildTransformWith(t, "tokens:"+tc.entry+`
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, mapBuilder(sources))
+
+			first, cancel := context.WithCancel(context.Background())
+			req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+			res, err := o.TransformRequest(first, newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+			cancel()
+
+			req = newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+			res, err = o.TransformRequest(context.Background(), newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+			require.Equal(t, "Bearer minted-token", req.Header.Get("Authorization"))
+			require.Equal(t, 2, srv.Calls(), "the expired token must be refreshed")
+		})
+	}
+}
+
+func TestTokenEndpointTimeout(t *testing.T) {
+	prev := tokenEndpointTimeout
+	tokenEndpointTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { tokenEndpointTimeout = prev })
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	// Cleanup runs LIFO: unblock handlers before srv.Close waits for them.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+	tctx := newContext()
+	start := time.Now()
+	res, err := o.TransformRequest(context.Background(), tctx, req)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second, "stalled token endpoint must time out promptly")
+	require.Equal(t, transform.ActionReject, res.Action)
+	require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+	require.Equal(t, "token_unavailable", tctx.DrainAnnotations()["rejected"])
+}
+
+// When a token refresh is stalled, another caller whose context is canceled or
+// times out must return promptly with its own context error without aborting
+// the shared in-flight refresh or starting another exchange.
+func TestStalledRefreshRespectsCallerCancellation(t *testing.T) {
+	cases := []struct {
+		name    string
+		makeCtx func(t *testing.T) context.Context
+		wantErr error
+	}{
+		{
+			name: "context canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(20*time.Millisecond, cancel)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "context deadline exceeded",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				// Response write errors in a test handler are irrelevant once the test asserts the client outcome.
+				_, _ = w.Write([]byte(`{"access_token":"minted-token","token_type":"Bearer","expires_in":3600}`))
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(unblock)
+
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+			// First caller kicks off the stalled refresh.
+			firstDone := make(chan error, 1)
+			firstReq := newRequest(t, http.MethodGet, "https://api.example.com/v1/first")
+			go func() {
+				res, err := o.TransformRequest(context.Background(), newContext(), firstReq)
+				if err != nil {
+					firstDone <- err
+					return
+				}
+				if res.Action != transform.ActionContinue {
+					firstDone <- fmt.Errorf("unexpected action %v", res.Action)
+					return
+				}
+				firstDone <- nil
+			}()
+
+			<-started
+
+			// Second caller's context cancels while the refresh is stalled.
+			start := time.Now()
+			_, err := o.entries[0].mint(tc.makeCtx(t))
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Less(t, time.Since(start), 2*time.Second, "canceled caller must not wait for tokenEndpointTimeout")
+
+			// A TransformRequest with a canceling context also returns promptly with 502.
+			req2 := newRequest(t, http.MethodGet, "https://api.example.com/v1/second")
+			tctx2 := newContext()
+			start = time.Now()
+			res2, err := o.TransformRequest(tc.makeCtx(t), tctx2, req2)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 2*time.Second)
+			require.Equal(t, transform.ActionReject, res2.Action)
+			require.Equal(t, http.StatusBadGateway, res2.Response.StatusCode)
+			require.Equal(t, "token_unavailable", tctx2.DrainAnnotations()["rejected"])
+
+			// Release the stalled exchange: the first caller must still succeed
+			// and no second exchange may have been started.
+			unblock()
+			require.NoError(t, <-firstDone)
+			require.Equal(t, "Bearer minted-token", firstReq.Header.Get("Authorization"))
+			require.Equal(t, int32(1), calls.Load(), "canceled callers must not trigger extra exchanges")
+		})
+	}
+}
+
+// An already-canceled or already-expired request context must return promptly
+// without hitting the token endpoint.
+func TestAlreadyCanceledContextDoesNotTriggerExchange(t *testing.T) {
+	cases := []struct {
+		name    string
+		makeCtx func(t *testing.T) context.Context
+		wantErr error
+	}{
+		{
+			name: "context canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "context deadline exceeded",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTokenServer(t, nil)
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+			_, err := o.entries[0].mint(tc.makeCtx(t))
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, 0, srv.Calls(), "canceled context must not trigger a token exchange")
+
+			req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+			res, err := o.TransformRequest(tc.makeCtx(t), newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionReject, res.Action)
+			require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+			require.Equal(t, 0, srv.Calls(), "canceled request must not trigger a token exchange")
+		})
+	}
+}
+
+// Concurrent callers overlapping during an in-flight refresh share that single
+// exchange and all receive the minted token.
+func TestConcurrentRequestsShareSingleInFlightRefresh(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Response write errors in a test handler are irrelevant once the test asserts the client outcome.
+		_, _ = w.Write([]byte(`{"access_token":"shared-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(unblock)
+
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+	const n = 10
+	reqs := make([]*http.Request, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		reqs[i] = newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := o.TransformRequest(context.Background(), newContext(), reqs[idx])
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if res.Action != transform.ActionContinue {
+				errs[idx] = fmt.Errorf("unexpected action %v", res.Action)
+			}
+		}(i)
+	}
+
+	<-started
+	// Give the remaining goroutines a brief moment to attach to the in-flight call.
+	time.Sleep(25 * time.Millisecond)
+	unblock()
+	wg.Wait()
+
+	for i := range n {
+		require.NoError(t, errs[i])
+		require.Equal(t, "Bearer shared-token", reqs[i].Header.Get("Authorization"))
+	}
+	require.Equal(t, int32(1), calls.Load(), "all concurrent callers must share one in-flight exchange")
+}
+
 func TestNoMatchingEntryPassesThrough(t *testing.T) {
 	srv := newTokenServer(t, nil)
 	o := buildTransformWith(t, `
@@ -621,6 +994,60 @@ tokens:
 	require.Equal(t, 3600, decoded.ExpiresIn)
 	require.Equal(t, "oauth2_token_endpoint", tctx.DrainAnnotations()["stubbed"])
 	require.Equal(t, 0, srv.Calls(), "the real token endpoint must not be hit when stubbing")
+}
+
+func TestStubsTokenEndpointCaseInsensitive(t *testing.T) {
+	srv := newTokenServer(t, nil)
+
+	cases := []struct {
+		name          string
+		tokenEndpoint string
+		reqHost       string
+		reqURL        string
+	}{
+		{
+			name:          "uppercase request host",
+			tokenEndpoint: "https://auth.example.com/oauth/token",
+			reqHost:       "AUTH.EXAMPLE.COM",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+		{
+			name:          "mixed case request host with port",
+			tokenEndpoint: "https://auth.example.com/oauth/token",
+			reqHost:       "Auth.Example.Com:443",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+		{
+			name:          "uppercase configured endpoint host",
+			tokenEndpoint: "https://AUTH.EXAMPLE.COM/oauth/token",
+			reqHost:       "auth.example.com",
+			reqURL:        "https://auth.example.com/oauth/token",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id: {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+tc.tokenEndpoint+`"
+    rules:
+      - host: "auth.example.com"
+`, ccBuilder())
+
+			req := newRequest(t, http.MethodPost, tc.reqURL)
+			req.Host = tc.reqHost
+			tctx := newContext()
+			res, err := o.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionStub, res.Action)
+			require.Empty(t, req.Header.Get("Authorization"))
+			require.Equal(t, "oauth2_token_endpoint", tctx.DrainAnnotations()["stubbed"])
+			require.Equal(t, 0, srv.Calls())
+		})
+	}
 }
 
 // A non-token path on the token endpoint host is not stubbed.

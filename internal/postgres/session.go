@@ -7,12 +7,18 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 )
+
+// maxFrontendMessageBodyLen caps every client message after the startup packet.
+// pgproto3 otherwise accepts bodies up to the protocol's multi-gigabyte length
+// field and allocates the declared size before decoding the message.
+const maxFrontendMessageBodyLen = 16 << 20
 
 // runSession owns a single client connection from accept through close. It
 // performs the proxy-side handshake under a deadline, selects a route from the
@@ -24,7 +30,7 @@ func runSession(ctx context.Context, clientConn net.Conn, listener *Listener, lo
 
 	_ = clientConn.SetDeadline(time.Now().Add(handshakeTimeout))
 
-	backend := pgproto3.NewBackend(clientConn, clientConn)
+	backend := newClientBackend(clientConn)
 
 	startup, err := receiveStartup(clientConn, backend)
 	if err != nil {
@@ -109,6 +115,12 @@ func runSession(ctx context.Context, clientConn net.Conn, listener *Listener, lo
 
 	relay := newRelay(clientConn, hijacked.Conn, backend, hijacked.Frontend, upstream, logger)
 	relay.run()
+}
+
+func newClientBackend(conn net.Conn) *pgproto3.Backend {
+	backend := pgproto3.NewBackend(conn, conn)
+	backend.SetMaxBodyLen(maxFrontendMessageBodyLen)
+	return backend
 }
 
 // receiveStartup handles the optional SSLRequest / GSSEncRequest preludes and
@@ -212,7 +224,8 @@ func dialUpstream(ctx context.Context, upstream *Upstream) (*pgconn.PgConn, erro
 }
 
 // applySessionSetup prepares the upstream session before the relay starts: it
-// applies the upstream's pinned settings, then issues `SET ROLE "<role>"`.
+// applies the proxy-managed lexer settings and the upstream's pinned settings,
+// then issues `SET ROLE "<role>"`.
 //
 // Settings are applied first, while the session still runs as the connecting
 // (login) user, so a setting that requires elevated privilege isn't blocked by
@@ -226,7 +239,7 @@ func dialUpstream(ctx context.Context, upstream *Upstream) (*pgconn.PgConn, erro
 // between queries and would defeat the policy; that constraint is enforced by
 // deployment configuration rather than by a runtime probe.
 func applySessionSetup(ctx context.Context, conn *pgconn.PgConn, upstream *Upstream) error {
-	for _, s := range upstream.Settings() {
+	for _, s := range append(slices.Clone(lexerSettings), upstream.Settings()...) {
 		rr := conn.ExecParams(ctx, "SELECT set_config($1, $2, false)",
 			[][]byte{[]byte(s.Name), []byte(s.Value)}, nil, nil, nil)
 		if _, err := rr.Close(); err != nil {
@@ -267,9 +280,8 @@ func completeClientHandshake(backend *pgproto3.Backend, hj *pgconn.HijackedConn)
 // relay drives the bidirectional message pump between client and upstream
 // after the role has been set on the upstream session.
 //
-// Two goroutines do socket I/O: c2s reads client messages and rejects
-// role-changing statements (and DO blocks) before forwarding everything else;
-// s2c is a pure passthrough.
+// Two goroutines do socket I/O: c2s reads client messages and applies the
+// statement and protocol policy before forwarding; s2c is a pure passthrough.
 //
 // Writes to the client serialize through clientWriteMu since both goroutines
 // may write — c2s when synthesizing a reject, s2c when forwarding the normal
@@ -285,6 +297,10 @@ type relay struct {
 	logger   *slog.Logger
 
 	clientWriteMu sync.Mutex
+	// txStatus is the last ReadyForQuery status received from upstream. It is
+	// protected by clientWriteMu so synthetic ReadyForQuery messages preserve
+	// the upstream transaction state.
+	txStatus byte
 
 	// skipExtended, when true, drops client Bind/Describe/Execute/Close
 	// messages until a Sync is observed. Set when a Parse is rejected: per the
@@ -304,6 +320,7 @@ func newRelay(clientConn, upstreamConn net.Conn, backend *pgproto3.Backend, fron
 		frontend:     frontend,
 		upstream:     upstream,
 		logger:       logger,
+		txStatus:     'I',
 	}
 }
 
@@ -327,8 +344,8 @@ func (r *relay) run() {
 	<-done
 }
 
-// clientToServer reads frontend messages from the client and forwards them
-// upstream, rejecting only role-changing statements and DO blocks.
+// clientToServer reads frontend messages from the client and forwards those
+// permitted by the statement and protocol policy upstream.
 func (r *relay) clientToServer() {
 	for {
 		msg, err := r.backend.Receive()
@@ -370,13 +387,23 @@ func (r *relay) clientToServer() {
 				return
 			}
 
+		case *pgproto3.FunctionCall:
+			if r.skipExtended {
+				continue
+			}
+			// FunctionCall invokes a function by OID without carrying SQL text,
+			// so the proxy cannot apply its statement policy. The protocol is a
+			// legacy fast path; reject it rather than forwarding an opaque call.
+			r.writeReject(RejectFunctionCall, true)
+			continue
+
 		case *pgproto3.Sync:
 			if r.skipExtended {
 				// We rejected an earlier Parse in this extended-query batch.
 				// Synthesize a ReadyForQuery for the client and consume the
 				// Sync without forwarding upstream.
 				r.skipExtended = false
-				r.writeClient(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+				r.writeReadyForQuery()
 				continue
 			}
 			r.frontend.Send(m)
@@ -406,8 +433,17 @@ func (r *relay) writeReject(reason RejectReason, withReadyForQuery bool) {
 
 	r.backend.Send(rejectError(reason))
 	if withReadyForQuery {
-		r.backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		r.backend.Send(&pgproto3.ReadyForQuery{TxStatus: r.txStatus})
 	}
+	_ = r.backend.Flush()
+}
+
+// writeReadyForQuery writes a synthetic ReadyForQuery carrying the most recent
+// transaction status observed from upstream.
+func (r *relay) writeReadyForQuery() {
+	r.clientWriteMu.Lock()
+	defer r.clientWriteMu.Unlock()
+	r.backend.Send(&pgproto3.ReadyForQuery{TxStatus: r.txStatus})
 	_ = r.backend.Flush()
 }
 
@@ -417,6 +453,9 @@ func (r *relay) writeClient(msgs ...pgproto3.BackendMessage) {
 	r.clientWriteMu.Lock()
 	defer r.clientWriteMu.Unlock()
 	for _, m := range msgs {
+		if ready, ok := m.(*pgproto3.ReadyForQuery); ok {
+			r.txStatus = ready.TxStatus
+		}
 		r.backend.Send(m)
 	}
 	_ = r.backend.Flush()
@@ -435,7 +474,7 @@ func rejectError(reason RejectReason) *pgproto3.ErrorResponse {
 		return &pgproto3.ErrorResponse{
 			Severity: "ERROR",
 			Code:     "42501",
-			Message:  "blocked by iron-proxy policy: this session setting is managed by the proxy; clients may not SET / RESET / set_config it",
+			Message:  "blocked by iron-proxy policy: this session setting is managed by the proxy; clients may not SET or RESET it",
 		}
 	case RejectResetAll:
 		return &pgproto3.ErrorResponse{
@@ -449,13 +488,55 @@ func rejectError(reason RejectReason) *pgproto3.ErrorResponse {
 			Code:     "42501",
 			Message:  "blocked by iron-proxy policy: DISCARD ALL would reset the proxy-managed role and session settings",
 		}
+	case RejectSetConfig:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "42501",
+			Message:  "blocked by iron-proxy policy: set_config is not supported because session settings are managed by the proxy",
+		}
+	case RejectOpaqueSQLFunction:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "0A000",
+			Message:  "blocked by iron-proxy policy: functions that execute uninspectable SQL are not supported",
+		}
+	case RejectSettingsCatalogWrite:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "42501",
+			Message:  "blocked by iron-proxy policy: writing to pg_settings, or defining a view or rule over it, is not supported because session settings are managed by the proxy",
+		}
+	case RejectCallbackDefinition:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "0A000",
+			Message:  "blocked by iron-proxy policy: definitions that bind functions as callbacks (aggregates, operators, types, casts, and similar) are not supported",
+		}
+	case RejectFunctionCall:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "0A000",
+			Message:  "blocked by iron-proxy policy: the legacy FunctionCall protocol is not supported",
+		}
+	case RejectUninspectableRoutine:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "0A000",
+			Message:  "blocked by iron-proxy policy: function and procedure definitions must use inspectable SQL or PL/pgSQL without dynamic SQL",
+		}
+	case RejectParseError:
+		return &pgproto3.ErrorResponse{
+			Severity: "ERROR",
+			Code:     "42601",
+			Message:  "blocked by iron-proxy policy: statement could not be parsed by the proxy's SQL parser",
+		}
 	case RejectClientRoleChange:
 		fallthrough
 	default:
 		return &pgproto3.ErrorResponse{
 			Severity: "ERROR",
 			Code:     "42501",
-			Message:  "blocked by iron-proxy policy: role is managed by the proxy; clients may not issue SET ROLE / SET SESSION AUTHORIZATION / RESET ROLE / set_config('role',...) / set_config('session_authorization',...)",
+			Message:  "blocked by iron-proxy policy: role is managed by the proxy; clients may not issue SET ROLE / SET SESSION AUTHORIZATION / RESET ROLE",
 		}
 	}
 }
