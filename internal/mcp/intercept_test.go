@@ -180,6 +180,37 @@ func TestEvaluateRequestChunkedOversizeDenies(t *testing.T) {
 	require.Equal(t, ReasonOversizeBody, tr.Messages[0].Reason)
 }
 
+func TestEvaluateRequestExpandedPrefixOversizeDenies(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	// Prefix is a valid allowed JSON-RPC call containing a short placeholder.
+	// A prior transform (e.g. secrets body swap) expands the buffered prefix
+	// past the declared Content-Length while unread remainder bytes stay in
+	// BufferedBody. MCP must still reject the request as oversize.
+	prefix := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"k":"TOK"}}`
+	tail := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_repo"}}`
+	expanded := strings.ReplaceAll(prefix, "TOK", strings.Repeat("X", len(tail)+16))
+
+	bb := transform.NewBufferedBody(io.NopCloser(strings.NewReader(prefix+tail)), int64(len(prefix)))
+	_, err := io.ReadAll(bb)
+	require.NoError(t, err)
+	bb.ReplaceBuffered([]byte(expanded))
+
+	req := newJSONRequest(t, prefix)
+	req.Body = bb
+	req.ContentLength = int64(len(prefix + tail))
+	require.Greater(t, int64(len(expanded)), req.ContentLength)
+
+	tr := &Trace{Server: s.Name}
+	resp, err := p.EvaluateRequest(s, req, tr)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, tr.Messages, 1)
+	require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+	require.Equal(t, ReasonOversizeBody, tr.Messages[0].Reason)
+}
+
 func TestEvaluateRequestDeniesCaseVariantKeys(t *testing.T) {
 	p := newTestPolicy(t)
 	s := p.MatchServer(newJSONRequest(t, "{}"))

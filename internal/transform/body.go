@@ -19,7 +19,7 @@ import (
 // only the first maxBytes, and StreamingReader() forwards the rest.
 type BufferedBody struct {
 	once     sync.Once
-	mu       sync.Mutex // protects data and pos
+	mu       sync.Mutex // protects original, rest, data, and pos
 	original io.ReadCloser
 	rest     io.ReadCloser // bytes beyond maxBytes, unread by transforms
 	data     []byte
@@ -66,19 +66,39 @@ func (b *BufferedBody) Read(p []byte) (int, error) {
 func (b *BufferedBody) buffer() error {
 	var err error
 	b.once.Do(func() {
-		var r io.Reader = b.original
+		b.mu.Lock()
+		orig := b.original
+		b.mu.Unlock()
+		if orig == nil {
+			return
+		}
+		var r io.Reader = orig
 		if b.maxBytes > 0 {
 			r = io.LimitReader(r, b.maxBytes)
 		}
-		b.data, err = io.ReadAll(r)
-		if err == nil && b.maxBytes > 0 && int64(len(b.data)) == b.maxBytes {
-			b.rest = b.original
+		data, readErr := io.ReadAll(r)
+		err = readErr
+		var rest io.ReadCloser
+		if err == nil && b.maxBytes > 0 && int64(len(data)) == b.maxBytes {
+			rest = orig
 		} else {
-			b.original.Close()
+			_ = orig.Close() // body already consumed or errored
 		}
+		b.mu.Lock()
+		b.data = data
+		b.rest = rest
 		b.original = nil
+		b.mu.Unlock()
 	})
 	return err
+}
+
+// Truncated reports whether buffering reached maxBytes and retained unread
+// bytes beyond the buffered prefix.
+func (b *BufferedBody) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rest != nil
 }
 
 // ReplaceBuffered replaces the bytes transforms can see and rewinds the body.
@@ -93,15 +113,16 @@ func (b *BufferedBody) ReplaceBuffered(data []byte) {
 // ForwardedLength returns the length StreamingReader will produce for a body
 // the client declared as declared bytes. Call it only when Len returns -1.
 func (b *BufferedBody) ForwardedLength(declared int64) int64 {
-	if b.rest == nil || declared < 0 {
+	b.mu.Lock()
+	rest := b.rest
+	n := int64(len(b.data))
+	b.mu.Unlock()
+	if rest == nil || declared < 0 {
 		return declared
 	}
 	if declared < b.maxBytes {
 		return -1
 	}
-	b.mu.Lock()
-	n := int64(len(b.data))
-	b.mu.Unlock()
 	return declared - b.maxBytes + n
 }
 
@@ -119,18 +140,20 @@ func (b *BufferedBody) Reset() {
 // returns a reader over the buffer from the current position, followed by any
 // bytes beyond maxBytes.
 func (b *BufferedBody) StreamingReader() io.Reader {
+	b.mu.Lock()
 	if b.original != nil {
 		r := b.original
 		b.original = nil
+		b.mu.Unlock()
 		return r
 	}
-	b.mu.Lock()
 	data := b.data
 	pos := b.pos
+	rest := b.rest
 	b.mu.Unlock()
 	buffered := bytes.NewReader(data[pos:])
-	if b.rest != nil {
-		return io.MultiReader(buffered, b.rest)
+	if rest != nil {
+		return io.MultiReader(buffered, rest)
 	}
 	return buffered
 }
@@ -138,26 +161,27 @@ func (b *BufferedBody) StreamingReader() io.Reader {
 // Len returns the total size of the buffered body, or -1 if the body has not
 // been buffered yet or bytes beyond maxBytes may remain.
 func (b *BufferedBody) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.original != nil || b.rest != nil {
 		return -1
 	}
-	b.mu.Lock()
-	n := len(b.data)
-	b.mu.Unlock()
-	return n
+	return len(b.data)
 }
 
 // Close closes the underlying reader if it has not been consumed.
 func (b *BufferedBody) Close() error {
-	if b.original != nil {
-		err := b.original.Close()
-		b.original = nil
-		return err
+	b.mu.Lock()
+	orig := b.original
+	b.original = nil
+	rest := b.rest
+	b.rest = nil
+	b.mu.Unlock()
+	if orig != nil {
+		return orig.Close()
 	}
-	if b.rest != nil {
-		err := b.rest.Close()
-		b.rest = nil
-		return err
+	if rest != nil {
+		return rest.Close()
 	}
 	return nil
 }

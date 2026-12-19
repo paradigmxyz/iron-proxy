@@ -102,6 +102,66 @@ func TestBodyCapture_BodyExceedsCap_TruncatesWithFlag(t *testing.T) {
 	require.Equal(t, true, ann["truncated"])
 }
 
+func TestBodyCapture_GlobalLimitTruncation(t *testing.T) {
+	cases := []struct {
+		name          string
+		globalCap     int64
+		captureCap    int64
+		body          string
+		wantBody      string
+		wantTruncated bool
+	}{
+		{
+			name:          "capture cap greater than global cap",
+			globalCap:     16,
+			captureCap:    64,
+			body:          strings.Repeat("a", 40),
+			wantBody:      strings.Repeat("a", 16),
+			wantTruncated: true,
+		},
+		{
+			name:          "capture cap equal to global cap",
+			globalCap:     16,
+			captureCap:    16,
+			body:          strings.Repeat("b", 40),
+			wantBody:      strings.Repeat("b", 16),
+			wantTruncated: true,
+		},
+		{
+			name:          "body under both caps",
+			globalCap:     16,
+			captureCap:    64,
+			body:          "short",
+			wantBody:      "short",
+			wantTruncated: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bc := newTransform(t, tc.captureCap, []hostmatch.RuleConfig{
+				{Host: "api.anthropic.com"},
+			})
+			req := httptest.NewRequest("POST", "http://api.anthropic.com/v1/messages", strings.NewReader(tc.body))
+			req.Host = "api.anthropic.com"
+			req.Body = transform.NewBufferedBody(req.Body, tc.globalCap)
+			tctx := &transform.TransformContext{}
+
+			res, err := bc.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+
+			require.NotNil(t, tctx.BodyCapture)
+			require.Equal(t, tc.wantBody, tctx.BodyCapture.RequestBody())
+			require.Equal(t, tc.wantTruncated, tctx.BodyCapture.RequestBodyTruncated())
+
+			ann := tctx.DrainAnnotations()
+			require.Equal(t, len(tc.wantBody), ann["captured_bytes"])
+			require.Equal(t, tc.wantTruncated, ann["truncated"])
+		})
+	}
+}
+
 func TestBodyCapture_Truncation_TrimsPartialUTF8Rune(t *testing.T) {
 	// Cap falls in the middle of a multi-byte rune. The captured body must be
 	// valid UTF-8 (no dangling fragment) so it renders cleanly in audit JSON.

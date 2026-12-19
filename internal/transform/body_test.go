@@ -127,22 +127,24 @@ func (c *closeTracker) Close() error {
 
 func TestBufferedBody_BeyondLimit(t *testing.T) {
 	tests := []struct {
-		name        string
-		input       string
-		replacement string
-		want        string
-		wantLen     int
-		wantForward int64
+		name          string
+		input         string
+		replacement   string
+		want          string
+		wantLen       int
+		wantTruncated bool
+		wantForward   int64
 	}{
-		{name: "over limit", input: "hello world", want: "hello world", wantLen: -1, wantForward: 11},
-		{name: "exactly at limit", input: "hello", want: "hello", wantLen: -1, wantForward: 5},
-		{name: "under limit", input: "hi", want: "hi", wantLen: 2, wantForward: 2},
-		{name: "replaced prefix", input: "hello world", replacement: "goodbye", want: "goodbye world", wantLen: -1, wantForward: 13},
+		{name: "over limit", input: "hello world", want: "hello world", wantLen: -1, wantTruncated: true, wantForward: 11},
+		{name: "exactly at limit", input: "hello", want: "hello", wantLen: -1, wantTruncated: true, wantForward: 5},
+		{name: "under limit", input: "hi", want: "hi", wantLen: 2, wantTruncated: false, wantForward: 2},
+		{name: "replaced prefix", input: "hello world", replacement: "goodbye", want: "goodbye world", wantLen: -1, wantTruncated: true, wantForward: 13},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			body := NewBufferedBody(io.NopCloser(strings.NewReader(tc.input)), 5)
+			require.False(t, body.Truncated())
 
 			seen, err := io.ReadAll(body)
 			require.NoError(t, err)
@@ -153,6 +155,7 @@ func TestBufferedBody_BeyondLimit(t *testing.T) {
 			body.Reset()
 
 			require.Equal(t, tc.wantLen, body.Len())
+			require.Equal(t, tc.wantTruncated, body.Truncated())
 			require.Equal(t, tc.wantForward, body.ForwardedLength(int64(len(tc.input))))
 			require.Equal(t, int64(-1), body.ForwardedLength(-1))
 			if tc.wantLen == -1 {
