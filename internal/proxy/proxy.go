@@ -72,10 +72,46 @@ type Proxy struct {
 	// MITM TLS handshakes on tunnel connections. Zero uses
 	// defaultTunnelHandshakeTimeout. Overridable in tests.
 	tunnelHandshakeTimeout atomic.Int64
-	ready                  func() bool
+	// replayBufferBudget bounds aggregate in-flight memory held by speculative
+	// HTTP/2 replay buffers across concurrent requests.
+	replayBufferBudget replayBufferBudget
+	ready              func() bool
 }
 
-const notReadyMessage = "proxy is not ready: awaiting control-plane config"
+const (
+	notReadyMessage                = "proxy is not ready: awaiting control-plane config"
+	defaultReplayBufferBudgetBytes = 32 << 20 // 32 MiB
+)
+
+type replayBufferBudget struct {
+	limit int64
+	inUse atomic.Int64
+}
+
+func (b *replayBufferBudget) reserve(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if b.limit <= 0 || n > b.limit {
+		return false
+	}
+	for {
+		cur := b.inUse.Load()
+		if cur > b.limit-n {
+			return false
+		}
+		if b.inUse.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (b *replayBufferBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.inUse.Add(-n)
+}
 
 // Options configures Proxy construction.
 type Options struct {
@@ -142,6 +178,7 @@ func New(opts Options) *Proxy {
 		tenancy:              opts.Tenancy,
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
+		replayBufferBudget:   replayBufferBudget{limit: defaultReplayBufferBudgetBytes},
 	}
 
 	p.httpServer = &http.Server{
@@ -631,11 +668,25 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	responseRetryEnabled := p.responseRetryHandler != nil && replayEligible
 	// Buffer small bodies even without response retry so the transport can
 	// replay them when an HTTP/2 upstream refuses the stream (REFUSED_STREAM).
-	if replayEligible {
+	// Speculative buffering is bounded by an aggregate in-flight budget; when
+	// exhausted, fall back to streaming directly to upstream.
+	shouldBufferReplay := responseRetryEnabled
+	prepareLimit := bodyLimits.MaxRequestBodyBytes
+	if !shouldBufferReplay && replayEligible && prepareLimit > 0 && upstreamReq.ContentLength <= prepareLimit {
+		if p.replayBufferBudget.reserve(upstreamReq.ContentLength) {
+			reserved := upstreamReq.ContentLength
+			defer p.replayBufferBudget.release(reserved)
+			shouldBufferReplay = true
+			if reserved > 0 {
+				prepareLimit = reserved
+			}
+		}
+	}
+	if shouldBufferReplay {
 		upstreamReq.Body, replayBody, replayable, err = prepareReplayBody(
 			upstreamReq.Body,
 			upstreamReq.ContentLength,
-			bodyLimits.MaxRequestBodyBytes,
+			prepareLimit,
 		)
 		if err != nil {
 			if markIfClientCancel(r, err, result) {

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -214,6 +216,7 @@ func TestHTTPProxy_RetriesRefusedStreamWithBody(t *testing.T) {
 				require.Equal(t, tc.body, string(respBody))
 				require.Equal(t, tc.wantHeadersEnd, got.headersEndedStream)
 			}
+			require.Equal(t, int64(0), p.replayBufferBudget.inUse.Load())
 		})
 	}
 }
@@ -259,4 +262,282 @@ func TestHTTPProxy_PrepareReplayBodyClientCancel(t *testing.T) {
 	// markIfClientCancel returns without writing a 502 error response.
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Body.String())
+	require.Equal(t, int64(0), p.replayBufferBudget.inUse.Load())
+}
+
+func TestReplayBufferBudget(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "zero and negative reservations succeed without changing usage",
+			run: func(t *testing.T) {
+				b := replayBufferBudget{limit: 16}
+				require.True(t, b.reserve(0))
+				require.True(t, b.reserve(-5))
+				require.Equal(t, int64(0), b.inUse.Load())
+				b.release(0)
+				b.release(-5)
+				require.Equal(t, int64(0), b.inUse.Load())
+			},
+		},
+		{
+			name: "zero limit rejects positive reservations",
+			run: func(t *testing.T) {
+				b := replayBufferBudget{limit: 0}
+				require.False(t, b.reserve(1))
+				require.True(t, b.reserve(0))
+				require.Equal(t, int64(0), b.inUse.Load())
+			},
+		},
+		{
+			name: "enforces aggregate limit and restores capacity on release",
+			run: func(t *testing.T) {
+				b := replayBufferBudget{limit: 16}
+				require.True(t, b.reserve(10))
+				require.Equal(t, int64(10), b.inUse.Load())
+				require.False(t, b.reserve(7))
+				require.True(t, b.reserve(6))
+				require.Equal(t, int64(16), b.inUse.Load())
+				require.False(t, b.reserve(1))
+				b.release(10)
+				require.Equal(t, int64(6), b.inUse.Load())
+				require.True(t, b.reserve(10))
+				b.release(16)
+				require.Equal(t, int64(0), b.inUse.Load())
+			},
+		},
+		{
+			name: "rejects overflow without wrapping",
+			run: func(t *testing.T) {
+				b := replayBufferBudget{limit: math.MaxInt64}
+				require.True(t, b.reserve(10))
+				require.False(t, b.reserve(math.MaxInt64-5))
+				b.release(10)
+				require.Equal(t, int64(0), b.inUse.Load())
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+type blockingReadBody struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	data    *strings.Reader
+	err     error
+}
+
+func (b *blockingReadBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.data.Read(p)
+}
+
+func (b *blockingReadBody) Close() error { return nil }
+
+func TestHTTPProxy_ReplayBufferBudgetExhaustionAndRelease(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	require.NoError(t, err)
+
+	// Upstream echoing request bodies over HTTP/1.1 for streaming fallback verification.
+	echoUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body) // best-effort write in test server
+	}))
+	t.Cleanup(echoUpstream.Close)
+
+	pipeline := transform.NewPipeline(nil, transform.BodyLimits{MaxRequestBodyBytes: 64}, testLogger())
+	p := New(Options{
+		HTTPAddr:  "127.0.0.1:0",
+		CertCache: cache,
+		Pipeline:  transform.NewPipelineHolder(pipeline),
+		Logger:    testLogger(),
+	})
+	p.replayBufferBudget.limit = 16
+	tr := &http.Transport{}
+	p.transport = tr
+	t.Cleanup(tr.CloseIdleConnections)
+
+	// Request 1 reserves the entire 16-byte budget and stalls mid-read.
+	stalledBody := &blockingReadBody{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    strings.NewReader(strings.Repeat("x", 16)),
+	}
+	req1 := httptest.NewRequest(http.MethodPost, echoUpstream.URL+"/stalled", stalledBody)
+	req1.ContentLength = 16
+	rec1 := httptest.NewRecorder()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		p.handleDirectHTTP(rec1, req1)
+	}()
+
+	<-stalledBody.started
+	require.Equal(t, int64(16), p.replayBufferBudget.inUse.Load())
+
+	// While budget is exhausted, request 2 falls back to streaming and still succeeds.
+	payload2 := "streamed!!"
+	req2 := httptest.NewRequest(http.MethodPost, echoUpstream.URL+"/stream", strings.NewReader(payload2))
+	req2.ContentLength = int64(len(payload2))
+	rec2 := httptest.NewRecorder()
+	p.handleDirectHTTP(rec2, req2)
+	require.Equal(t, http.StatusOK, rec2.Code)
+	require.Equal(t, payload2, rec2.Body.String())
+	require.Equal(t, int64(16), p.replayBufferBudget.inUse.Load())
+
+	// Unblock request 1 and verify budget is released upon completion.
+	close(stalledBody.release)
+	<-done1
+	require.Equal(t, http.StatusOK, rec1.Code)
+	require.Equal(t, strings.Repeat("x", 16), rec1.Body.String())
+	require.Equal(t, int64(0), p.replayBufferBudget.inUse.Load())
+
+	// Verify budget is also released on body read error and upstream dial error.
+	cases := []struct {
+		name       string
+		body       io.ReadCloser
+		url        string
+		dialErr    error
+		wantStatus int
+	}{
+		{
+			name:       "body read error releases budget",
+			body:       &blockingReadBody{started: make(chan struct{}), release: closedChan(), err: errors.New("boom")},
+			url:        echoUpstream.URL + "/err",
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:       "upstream dial error releases budget",
+			body:       io.NopCloser(strings.NewReader("12345678")),
+			url:        "http://example.invalid/fail",
+			dialErr:    errors.New("dial failed"),
+			wantStatus: http.StatusBadGateway,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testProxy := New(Options{
+				HTTPAddr:  "127.0.0.1:0",
+				CertCache: cache,
+				Pipeline:  transform.NewPipelineHolder(pipeline),
+				Logger:    testLogger(),
+			})
+			testProxy.replayBufferBudget.limit = 16
+			if tc.dialErr != nil {
+				testProxy.transport = &http.Transport{
+					DialContext: func(context.Context, string, string) (net.Conn, error) {
+						return nil, tc.dialErr
+					},
+				}
+			} else {
+				testProxy.transport = &http.Transport{}
+			}
+			t.Cleanup(testProxy.transport.CloseIdleConnections)
+
+			req := httptest.NewRequest(http.MethodPost, tc.url, tc.body)
+			req.ContentLength = 8
+			rec := httptest.NewRecorder()
+			testProxy.handleDirectHTTP(rec, req)
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, int64(0), testProxy.replayBufferBudget.inUse.Load())
+		})
+	}
+}
+
+func closedChan() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+func TestHTTPProxy_ReplayBufferBudgetSkipsH2RetryWhenExhausted(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	require.NoError(t, err)
+
+	pipeline := transform.NewPipeline(nil, transform.BodyLimits{MaxRequestBodyBytes: 64}, testLogger())
+	p := New(Options{
+		HTTPAddr:  "127.0.0.1:0",
+		CertCache: cache,
+		Pipeline:  transform.NewPipelineHolder(pipeline),
+		Logger:    testLogger(),
+	})
+	p.replayBufferBudget.limit = 16
+
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{Protocols: protocols}
+	p.transport = tr
+	t.Cleanup(tr.CloseIdleConnections)
+
+	// Exhaust the budget so non-empty requests fall back to streaming (no GetBody).
+	require.True(t, p.replayBufferBudget.reserve(16))
+	defer p.replayBufferBudget.release(16)
+
+	// Non-empty POST cannot be buffered while budget is exhausted, so REFUSED_STREAM returns 502.
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln1.Close() }) // best-effort cleanup
+	go serveRefuseFirstStream(ln1, make(chan h2ObservedStream, 1))
+
+	req1 := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/exhausted", ln1.Addr()), strings.NewReader("payload"))
+	req1.ContentLength = 7
+	rec1 := httptest.NewRecorder()
+	p.handleDirectHTTP(rec1, req1)
+	require.Equal(t, http.StatusBadGateway, rec1.Code)
+
+	// Empty POST consumes 0 bytes and remains H2-retryable even when budget is exhausted.
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln2.Close() }) // best-effort cleanup
+	observed2 := make(chan h2ObservedStream, 1)
+	go serveRefuseFirstStream(ln2, observed2)
+
+	req2 := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/empty", ln2.Addr()), http.NoBody)
+	req2.ContentLength = 0
+	rec2 := httptest.NewRecorder()
+	p.handleDirectHTTP(rec2, req2)
+	require.Equal(t, http.StatusOK, rec2.Code)
+	got2 := <-observed2
+	require.Empty(t, got2.body)
+	require.True(t, got2.headersEndedStream)
+
+	// Once budget is released, non-empty POST buffers and retries REFUSED_STREAM.
+	p.replayBufferBudget.release(16)
+	ln3, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln3.Close() }) // best-effort cleanup
+	observed3 := make(chan h2ObservedStream, 1)
+	go serveRefuseFirstStream(ln3, observed3)
+
+	req3 := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/recovered", ln3.Addr()), strings.NewReader("payload"))
+	req3.ContentLength = 7
+	rec3 := httptest.NewRecorder()
+	p.handleDirectHTTP(rec3, req3)
+	require.Equal(t, http.StatusOK, rec3.Code)
+	require.Equal(t, "payload", rec3.Body.String())
+	got3 := <-observed3
+	require.Equal(t, "payload", got3.body)
+	require.Equal(t, int64(0), p.replayBufferBudget.inUse.Load())
+
+	// Re-reserve so the defer release stays balanced.
+	require.True(t, p.replayBufferBudget.reserve(16))
 }
