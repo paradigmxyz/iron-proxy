@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1434,6 +1435,83 @@ func TestReplace_MatchPath_ClearsRawPath(t *testing.T) {
 
 	require.Equal(t, "/botsk-real-openai-key/sendMessage", req.URL.Path)
 	require.Empty(t, req.URL.RawPath, "RawPath must be cleared so net/http re-encodes from Path")
+}
+
+func TestReplace_MatchPath_KeepsEncodedSegments(t *testing.T) {
+	cases := []struct {
+		name             string
+		target           string
+		realValue        string
+		wantPath         string
+		wantEscaped      string
+		wantRawPathEmpty bool
+	}{
+		{
+			name:        "encoded slash",
+			target:      "/files/a%2Fb/proxy-tg-token",
+			wantPath:    "/files/a/b/sk-real-openai-key",
+			wantEscaped: "/files/a%2Fb/sk-real-openai-key",
+		},
+		{
+			name:        "encoded slash after token",
+			target:      "/botproxy-tg-token/objects/dir%2Fname.txt",
+			wantPath:    "/botsk-real-openai-key/objects/dir/name.txt",
+			wantEscaped: "/botsk-real-openai-key/objects/dir%2Fname.txt",
+		},
+		{
+			name:        "token used twice",
+			target:      "/proxy-tg-token/a%2Fb/proxy-tg-token",
+			wantPath:    "/sk-real-openai-key/a/b/sk-real-openai-key",
+			wantEscaped: "/sk-real-openai-key/a%2Fb/sk-real-openai-key",
+		},
+		{
+			name:             "percent-encoded proxy token clears RawPath",
+			target:           "/files/a%2Fb/proxy%2Dtg%2Dtoken",
+			wantPath:         "/files/a/b/sk-real-openai-key",
+			wantEscaped:      "/files/a/b/sk-real-openai-key",
+			wantRawPathEmpty: true,
+		},
+		{
+			name:        "real value needing percent-encoding",
+			target:      "/files/a%2Fb/proxy-tg-token",
+			realValue:   "real%val with?query#frag",
+			wantPath:    "/files/a/b/real%val with?query#frag",
+			wantEscaped: "/files/a%2Fb/real%25val%20with%3Fquery%23frag",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var s *Secrets
+			if tc.realValue != "" {
+				reg := sourceBuilderRegistry{
+					"env": &fakeBuilder{secrets: map[string]string{
+						"OPENAI_API_KEY": tc.realValue,
+					}},
+				}
+				var err error
+				s, err = newFromConfig(secretsConfig{Secrets: []secretEntry{telegramReplaceEntry()}}, reg)
+				require.NoError(t, err)
+			} else {
+				s = makeSecrets(t, []secretEntry{telegramReplaceEntry()})
+			}
+
+			req := telegramReq(tc.target)
+			require.NotEmpty(t, req.URL.RawPath, "net/http should keep the encoded form")
+			doTransform(t, s, req)
+
+			require.Equal(t, tc.wantPath, req.URL.Path)
+			require.Equal(t, tc.wantEscaped, req.URL.EscapedPath())
+			unescaped, err := url.PathUnescape(req.URL.EscapedPath())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPath, unescaped)
+			if tc.wantRawPathEmpty {
+				require.Empty(t, req.URL.RawPath)
+			} else {
+				require.Equal(t, tc.wantEscaped, req.URL.RawPath)
+			}
+			require.NotContains(t, req.URL.RawPath, "proxy-tg-token")
+		})
+	}
 }
 
 func TestReplace_MatchPath_DefaultOff(t *testing.T) {

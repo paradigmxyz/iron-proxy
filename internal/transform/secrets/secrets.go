@@ -572,11 +572,30 @@ func (s *Secrets) swapPath(req *http.Request, sec *resolvedSecret, realValue str
 	if path == "" || !strings.Contains(path, sec.proxyValue) {
 		return ""
 	}
-	req.URL.Path = strings.ReplaceAll(path, sec.proxyValue, realValue)
-	// RawPath is an optional encoded form; clear it so net/http re-derives
-	// the encoding from the new Path.
-	req.URL.RawPath = ""
+	newPath := strings.ReplaceAll(path, sec.proxyValue, realValue)
+	req.URL.RawPath = swapRawPath(req.URL.RawPath, newPath, sec.proxyValue, realValue)
+	req.URL.Path = newPath
 	return "path"
+}
+
+// swapRawPath swaps the proxy value in the encoded form of the path too, so
+// percent-encoded bytes elsewhere in the path (such as "%2F" in an object
+// name) reach the upstream unchanged. It returns "" when the result would not
+// be a valid encoding of newPath, or would match net/http's default encoding
+// anyway; net/http then derives the encoding from Path.
+func swapRawPath(rawPath, newPath, proxyValue, realValue string) string {
+	if rawPath == "" {
+		return ""
+	}
+	escapedReal := (&url.URL{Path: realValue}).EscapedPath()
+	newRawPath := strings.ReplaceAll(rawPath, proxyValue, escapedReal)
+	if decoded, err := url.PathUnescape(newRawPath); err != nil || decoded != newPath {
+		return ""
+	}
+	if newRawPath == (&url.URL{Path: newPath}).EscapedPath() {
+		return ""
+	}
+	return newRawPath
 }
 
 func (s *Secrets) swapBody(req *http.Request, sec *resolvedSecret, realValue string) string {
