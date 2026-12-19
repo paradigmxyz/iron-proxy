@@ -49,15 +49,14 @@ func (p *Policy) EvaluateRequest(server *Server, req *http.Request, trace *Trace
 
 	// Streamable HTTP sends JSON-RPC messages via POST. Inspect every POST
 	// regardless of its declared media type so clients cannot bypass policy by
-	// omitting or falsifying Content-Type. GET listeners and other shapes pass
-	// through; their responses are still wrapped if they arrive over
-	// text/event-stream so the listener stream is filtered.
-	if req.Method != http.MethodPost {
-		return nil, nil
-	}
-
+	// omitting or falsifying Content-Type. Body-less GET listeners and other
+	// non-POST requests pass through; their responses are still wrapped if they
+	// arrive over text/event-stream so the listener stream is filtered.
 	bb, ok := req.Body.(*transform.BufferedBody)
 	if !ok {
+		if req.Method != http.MethodPost && (req.Body == nil || req.Body == http.NoBody) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("mcp: expected *transform.BufferedBody, got %T", req.Body)
 	}
 	body, err := io.ReadAll(bb)
@@ -65,6 +64,22 @@ func (p *Policy) EvaluateRequest(server *Server, req *http.Request, trace *Trace
 		return nil, fmt.Errorf("mcp: reading request body: %w", err)
 	}
 	bb.Reset()
+
+	// A non-POST request (GET listener, DELETE session end) never carries a
+	// JSON-RPC message, so it is not evaluated. It must carry no body either:
+	// a server that acted on a body sent with another method would receive an
+	// unevaluated message with the gateway's credentials.
+	if req.Method != http.MethodPost {
+		if !bb.Truncated() && !(req.ContentLength > 0 && int64(len(body)) < req.ContentLength) && len(body) == 0 {
+			return nil, nil
+		}
+		trace.Append(Message{
+			Direction: DirectionRequest,
+			Decision:  DecisionDeny,
+			Reason:    ReasonBodyNotAllowed,
+		})
+		return badRequestResponse(req, p.errorMessage), nil
+	}
 
 	// If the buffered body hit the cap (retaining unread bytes beyond
 	// maxBytes) or the declared Content-Length exceeds what was read, we
@@ -155,6 +170,24 @@ func jsonRPCResponse(req *http.Request, body []byte) *http.Response {
 	return &http.Response{
 		StatusCode:    http.StatusOK,
 		Status:        "200 OK",
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        hdr,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		Request:       req,
+		ContentLength: int64(len(body)),
+	}
+}
+
+func badRequestResponse(req *http.Request, message string) *http.Response {
+	body := []byte(message + "\n")
+	hdr := http.Header{}
+	hdr.Set("Content-Type", "text/plain; charset=utf-8")
+	hdr.Set("Content-Length", strconv.Itoa(len(body)))
+	return &http.Response{
+		StatusCode:    http.StatusBadRequest,
+		Status:        "400 Bad Request",
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
