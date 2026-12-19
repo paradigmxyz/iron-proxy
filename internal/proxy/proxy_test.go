@@ -677,6 +677,24 @@ func TestHTTPProxy_RequestContentLengthPreserved(t *testing.T) {
 	require.Equal(t, requestBody, gotBody)
 }
 
+// readOnlyBodyTransform reads and resets the request body to exercise the
+// buffered-body path without modifying the payload.
+type readOnlyBodyTransform struct{}
+
+func (r *readOnlyBodyTransform) Name() string { return "read_only_body" }
+
+func (r *readOnlyBodyTransform) TransformRequest(_ context.Context, _ *transform.TransformContext, req *http.Request) (*transform.TransformResult, error) {
+	if _, err := io.ReadAll(req.Body); err != nil {
+		return nil, err
+	}
+	transform.RequireBufferedBody(req.Body).Reset()
+	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
+func (r *readOnlyBodyTransform) TransformResponse(_ context.Context, _ *transform.TransformContext, _ *http.Request, _ *http.Response) (*transform.TransformResult, error) {
+	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
 // The upstream must speak HTTP/2: over HTTP/1.1 net/http probes GET and HEAD
 // bodies and hides an empty body of unknown length.
 func TestHTTPProxy_EmptyRequestBodyOverHTTP2(t *testing.T) {
@@ -684,12 +702,17 @@ func TestHTTPProxy_EmptyRequestBodyOverHTTP2(t *testing.T) {
 		name          string
 		method        string
 		body          string
+		nilBody       bool
 		contentLength int64
 		responseRetry bool
+		readBody      bool
 	}{
 		{name: "GET", method: http.MethodGet},
+		{name: "GET with nil body", method: http.MethodGet, nilBody: true},
+		{name: "GET with body-reading transform", method: http.MethodGet, readBody: true},
 		{name: "HEAD", method: http.MethodHead},
 		{name: "POST", method: http.MethodPost},
+		{name: "MKCOL", method: "MKCOL"},
 		{name: "GET with response retry", method: http.MethodGet, responseRetry: true},
 		{name: "GET with unknown length body", method: http.MethodGet, body: "data", contentLength: -1},
 	}
@@ -709,16 +732,22 @@ func TestHTTPProxy_EmptyRequestBodyOverHTTP2(t *testing.T) {
 			defer upstream.Close()
 
 			var p *Proxy
-			if tc.responseRetry {
+			switch {
+			case tc.responseRetry:
 				authorizer := httptest.NewServer(http.NotFoundHandler())
 				defer authorizer.Close()
 				p = newResponseRetryTestProxy(t, authorizer, http.StatusPaymentRequired, nil, 1<<20)
-			} else {
+			case tc.readBody:
+				p, _, _, _ = startProxyWithTransforms(t, []transform.Transformer{&readOnlyBodyTransform{}})
+			default:
 				p, _, _, _ = startProxy(t)
 			}
 			p.transport = upstream.Client().Transport.(*http.Transport)
 
 			req := httptest.NewRequest(tc.method, upstream.URL+"/test", strings.NewReader(tc.body))
+			if tc.nilBody {
+				req.Body = nil
+			}
 			req.ContentLength = tc.contentLength
 			req.TLS.ServerName = "127.0.0.1"
 			recorder := httptest.NewRecorder()
