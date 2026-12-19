@@ -33,19 +33,35 @@ type Rule struct {
 	RequireTLS bool            // true = plain-HTTP requests never match
 }
 
+// MatchesHostAndPort returns true if req matches this rule's host/CIDR and
+// port conditions, ignoring method, path, and require_tls. Used for tunnel
+// preflight checks where the synthetic CONNECT carries the destination host
+// and port but not the inner request's method or path.
+func (r *Rule) MatchesHostAndPort(req *http.Request) bool {
+	if !r.matchesPort(req) {
+		return false
+	}
+	return r.Matcher.Matches(StripPort(req.Host))
+}
+
 // MatchesRequest returns true if req matches this rule, including the
 // require_tls and port conditions.
 func (r *Rule) MatchesRequest(req *http.Request) bool {
 	if r.RequireTLS && req.TLS == nil {
 		return false
 	}
-	if r.Ports != nil {
-		port, ok := requestPort(req)
-		if !ok || !r.Ports[port] {
-			return false
-		}
+	if !r.matchesPort(req) {
+		return false
 	}
 	return r.matches(StripPort(req.Host), req.Method, req.URL.Path)
+}
+
+func (r *Rule) matchesPort(req *http.Request) bool {
+	if r.Ports == nil {
+		return true
+	}
+	port, ok := requestPort(req)
+	return ok && r.Ports[port]
 }
 
 // requestPort extracts the effective destination port from req.Host, falling
@@ -162,6 +178,17 @@ func isWildcard(methods []string) bool {
 func MatchAnyRule(rules []Rule, req *http.Request) bool {
 	for _, r := range rules {
 		if r.MatchesRequest(req) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchAnyRuleHostAndPort returns true if the request matches any rule's
+// host/CIDR and port conditions, ignoring method, path, and require_tls.
+func MatchAnyRuleHostAndPort(rules []Rule, req *http.Request) bool {
+	for _, r := range rules {
+		if r.MatchesHostAndPort(req) {
 			return true
 		}
 	}

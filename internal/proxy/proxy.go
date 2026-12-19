@@ -648,6 +648,15 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 	}
 
+	// net/http treats ContentLength 0 with any Body other than nil or NoBody as
+	// an unknown length, so an empty request would be sent upstream as if it had
+	// a body. This must run after prepareReplayBody, which rewraps the body. It
+	// is deliberately not applied to the authorized replay below: NoBody lets the
+	// transport resend idempotent requests, which could repeat a paid request.
+	if upstreamReq.ContentLength == 0 {
+		upstreamReq.Body = http.NoBody
+	}
+
 	resp, err := p.doUpstream(upstreamReq)
 	if err != nil {
 		if markIfClientCancel(r, err, result) {

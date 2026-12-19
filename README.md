@@ -485,6 +485,11 @@ values before forwarding upstream. You control where it looks:
 - **`require`:** when `true`, requests to a matching host that do **not** contain
   the proxy token are rejected with 403. This prevents a compromised workload
   from bypassing the secret-swap mechanism with alternative credentials. Default: `false`.
+  The one exception is the synthetic CONNECT the proxy evaluates before opening
+  a MITM tunnel. That request never carries the proxy token, so `require` lets
+  it pass and does not resolve the secret for it. Every request inside the
+  tunnel is checked again and is still rejected without the token. In `sni-only`
+  mode nothing inside the tunnel is inspected, so that CONNECT stays rejected.
 - **`hosts`:** restrict swapping to specific domains or CIDRs.
 
 Query parameters are always scanned.
@@ -794,7 +799,9 @@ All protocols go through the same transform pipeline as regular HTTP/HTTPS
 requests. Absolute-form HTTP requests are handled by the normal HTTP proxy
 path. For CONNECT and SOCKS5, the proxy evaluates a synthetic CONNECT request
 against your allowlist and secrets transforms, so tunnel connections are
-subject to the same default-deny policy.
+subject to the same default-deny policy. The allowlist checks this synthetic
+CONNECT against hosts, CIDRs, and ports only. Method and path restrictions of a
+rule apply to the requests inside the tunnel.
 
 After the CONNECT or SOCKS5 handshake, the proxy peeks at the first byte to
 detect the inner protocol:
