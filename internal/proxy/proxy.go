@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironsh/iron-proxy/internal/certcache"
@@ -67,7 +68,11 @@ type Proxy struct {
 	// 443 in production so a client-supplied CONNECT port cannot pivot an
 	// allowlisted hostname onto a different port. Overridable in tests.
 	sniUpstreamPort string
-	ready           func() bool
+	// tunnelHandshakeTimeout bounds protocol peeking, SOCKS5 negotiation, and
+	// MITM TLS handshakes on tunnel connections. Zero uses
+	// defaultTunnelHandshakeTimeout. Overridable in tests.
+	tunnelHandshakeTimeout atomic.Int64
+	ready                  func() bool
 }
 
 const notReadyMessage = "proxy is not ready: awaiting control-plane config"
@@ -284,8 +289,35 @@ func (p *Proxy) beginPipelineRun(result *transform.PipelineResult, tnt *transfor
 	result.StartedAt = time.Now()
 	return pl, func() {
 		result.Duration = time.Since(result.StartedAt)
+		result.Err = sanitizeURLError(result.Err)
 		pl.EmitAudit(result)
 	}
+}
+
+// sanitizeURLError strips the URL from *url.Error so post-swap secrets in the
+// request query or path never reach audit logs or OTLP records.
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return fmt.Errorf("%s: %w", uerr.Op, uerr.Err)
+	}
+	return err
+}
+
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func (p *Proxy) isReady() bool {
@@ -316,7 +348,7 @@ func notReadyResponse() *http.Response {
 // validateRequest rejects request shapes that policy and the upstream could
 // interpret differently. It returns a machine-readable reason for the audit
 // trace and a client-facing message, or ("", "") when r is acceptable.
-func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
+func (p *Proxy) validateRequest(r *http.Request, tunnelInfo *transform.TunnelInfo) (reason, msg string) {
 	if r.Host == "" {
 		return "missing_host", "missing Host header"
 	}
@@ -326,6 +358,11 @@ func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
 	// names a different authority.
 	if r.URL.Opaque != "" {
 		return "unsupported_request_target", "unsupported request target"
+	}
+	if _, port, err := net.SplitHostPort(r.Host); err == nil {
+		if !isValidPort(port) {
+			return "invalid_port", "invalid port in Host header"
+		}
 	}
 	hostOnly := hostmatch.StripPort(r.Host)
 	if !hostmatch.IsCanonicalHost(hostOnly) {
@@ -344,6 +381,19 @@ func (p *Proxy) validateRequest(r *http.Request) (reason, msg string) {
 			slog.String("host", r.Host),
 		)
 		return "sni_host_mismatch", "SNI and Host header mismatch"
+	}
+	if tunnelInfo != nil && tunnelInfo.Target != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if !sameAuthority(r.Host, tunnelInfo.Target, scheme) {
+			p.logger.Warn("Host does not match CONNECT target",
+				slog.String("connect_target", tunnelInfo.Target),
+				slog.String("host", r.Host),
+			)
+			return "connect_authority_mismatch", "Host does not match CONNECT target"
+		}
 	}
 	return "", ""
 }
@@ -417,7 +467,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		result.Tenant = tenantToken
 	}
 
-	if reason, msg := p.validateRequest(r); reason != "" {
+	if reason, msg := p.validateRequest(r, tunnelInfo); reason != "" {
 		markInvalidRequest(result, reason)
 		http.Error(w, msg, http.StatusBadRequest)
 		return
@@ -560,6 +610,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	sanitizeUpstreamHeaders(upstreamReq.Header)
+	// Strip client Accept-Encoding on MCP-matched requests so Go's
+	// http.Transport negotiates and decompresses gzip transparently instead
+	// of handing compressed bytes to the MCP response filter.
+	if mcpServer != nil {
+		upstreamReq.Header.Del("Accept-Encoding")
+	}
 	// If a transform buffered the request body, set ContentLength so the
 	// upstream receives a Content-Length header instead of chunked encoding.
 	// Otherwise, preserve the original Content-Length from the client.
@@ -604,6 +660,15 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 				}
 			}
 		}
+	}
+
+	// net/http treats ContentLength 0 with any Body other than nil or NoBody as
+	// an unknown length, so an empty request would be sent upstream as if it had
+	// a body. This must run after prepareReplayBody, which rewraps the body. It
+	// is deliberately not applied to the authorized replay below: NoBody lets the
+	// transport resend idempotent requests, which could repeat a paid request.
+	if upstreamReq.ContentLength == 0 {
+		upstreamReq.Body = http.NoBody
 	}
 
 	resp, err := p.doUpstream(upstreamReq)
@@ -1145,6 +1210,29 @@ func containsDotSegments(p string) bool {
 		}
 	}
 	return false
+}
+
+// sameAuthority reports whether an inner request's Host names the same origin
+// as the CONNECT target: host compared ASCII case-insensitively, port by value,
+// with the scheme's default port filled in when absent (RFC 9110 §4.2.3).
+func sameAuthority(innerHost, connectTarget, scheme string) bool {
+	def := "443"
+	if scheme == "http" {
+		def = "80"
+	}
+	ih, ip := hostPortOrDefault(innerHost, def)
+	ch, cp := hostPortOrDefault(connectTarget, def)
+	return hostmatch.ASCIILower(ih) == hostmatch.ASCIILower(ch) && ip == cp
+}
+
+// hostPortOrDefault splits host:port, using def when no port is present. A
+// bracketed IPv6 literal without a port is unwrapped so it compares equal to
+// the host net.SplitHostPort returns for the with-port form.
+func hostPortOrDefault(hostport, def string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"), def
 }
 
 func copyHeaders(dst, src http.Header) {

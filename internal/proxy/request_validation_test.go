@@ -2,12 +2,15 @@ package proxy
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
+	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
@@ -105,6 +109,21 @@ func TestHTTPProxy_RejectsAmbiguousRequests(t *testing.T) {
 			name:   "dot segment with encoded backslash",
 			raw:    "GET /get/..%5cheaders HTTP/1.1\r\nHost: " + upstreamAddr + "\r\n\r\n",
 			reason: "dot_segments",
+		},
+		{
+			name:   "invalid port with percent encoding",
+			raw:    "GET /path HTTP/1.1\r\nHost: 127.0.0.1:1%zz\r\n\r\n",
+			reason: "invalid_port",
+		},
+		{
+			name:   "invalid port zero",
+			raw:    "GET /path HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n",
+			reason: "invalid_port",
+		},
+		{
+			name:   "invalid port out of range",
+			raw:    "GET /path HTTP/1.1\r\nHost: 127.0.0.1:70000\r\n\r\n",
+			reason: "invalid_port",
 		},
 	}
 	for _, tc := range cases {
@@ -260,4 +279,94 @@ func TestHTTPProxy_WebSocketUsesOriginFormUpstream(t *testing.T) {
 	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
 
 	require.Equal(t, "GET /ws?x=1 HTTP/1.1 | "+upstreamAddr, <-gotRequest)
+}
+
+func TestSanitizeURLError(t *testing.T) {
+	inner := errors.New("invalid port")
+	uerr := &url.Error{
+		Op:  "parse",
+		URL: "https://api.example.com/path?token=sk-live-SUPERSECRET",
+		Err: inner,
+	}
+	sanitized := sanitizeURLError(uerr)
+	require.NotNil(t, sanitized)
+	require.NotContains(t, sanitized.Error(), "sk-live-SUPERSECRET")
+	require.Contains(t, sanitized.Error(), "parse")
+	require.ErrorIs(t, sanitized, inner)
+	require.Nil(t, sanitizeURLError(nil))
+}
+
+func TestMCPProxy_StripsClientAcceptEncoding(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"allowed"},{"name":"secret_tool"}]}}`
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(payload))
+			_ = gz.Close()
+			return
+		}
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer upstream.Close()
+
+	policy, err := mcp.Compile(mcp.Config{Servers: []mcp.ServerConfig{{
+		Name:  "test-mcp",
+		Rules: []hostmatch.RuleConfig{{Host: "127.0.0.1"}},
+		Tools: []mcp.ToolConfig{{Name: "allowed"}},
+	}}})
+	require.NoError(t, err)
+
+	var auditMu sync.Mutex
+	var audits []transform.PipelineResult
+	pipeline := transform.NewPipeline(nil, transform.BodyLimits{}, testLogger())
+	pipeline.SetAuditFunc(func(r *transform.PipelineResult) {
+		auditMu.Lock()
+		defer auditMu.Unlock()
+		audits = append(audits, *r)
+	})
+
+	p := New(Options{
+		HTTPAddr:      "127.0.0.1:0",
+		Pipeline:      transform.NewPipelineHolder(pipeline),
+		MCPPolicy:     mcp.NewPolicyHolder(policy),
+		UpstreamProxy: func(*http.Request) (*url.URL, error) { return url.Parse(upstream.URL) },
+		Logger:        testLogger(),
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = p.httpServer.Serve(ln) }()
+	t.Cleanup(func() { _ = p.httpServer.Close() })
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/mcp", ln.Addr()),
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	require.NoError(t, err)
+	req.Host = "127.0.0.1"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, string(body), `"allowed"`)
+	require.NotContains(t, string(body), `"secret_tool"`)
+
+	require.Eventually(t, func() bool {
+		auditMu.Lock()
+		defer auditMu.Unlock()
+		return len(audits) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	trace, ok := audits[0].MCP.(*mcp.Trace)
+	require.True(t, ok)
+	msgs := trace.MessagesSnapshot()
+	require.Len(t, msgs, 2)
+	require.Equal(t, mcp.DecisionFiltered, msgs[1].Decision)
+	require.Equal(t, 1, msgs[1].Filtered)
 }

@@ -81,8 +81,8 @@ func IsCanonicalHost(host string) bool {
 // Unicode case folding is deliberately not applied (e.g. U+0130 must not
 // fold to "i").
 func MatchGlob(pattern, name string) bool {
-	pattern = asciiLower(pattern)
-	name = asciiLower(name)
+	pattern = ASCIILower(pattern)
+	name = ASCIILower(name)
 	if pattern == "*" {
 		return true
 	}
@@ -94,7 +94,8 @@ func MatchGlob(pattern, name string) bool {
 	return matched
 }
 
-func asciiLower(s string) string {
+// ASCIILower lowercases ASCII A-Z without applying Unicode case folding.
+func ASCIILower(s string) string {
 	b := []byte(s)
 	for i, c := range b {
 		if 'A' <= c && c <= 'Z' {

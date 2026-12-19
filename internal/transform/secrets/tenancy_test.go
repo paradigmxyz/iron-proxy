@@ -104,6 +104,14 @@ func TestRestrictTenantSources_Transforms(t *testing.T) {
 			},
 		},
 		{
+			name:       "drops gcp_auth with workload_identity impersonate_service_account",
+			transforms: `[{"name":"gcp_auth","config":{"credentials_provider":{"type":"workload_identity","impersonate_service_account":"prowler@proj.iam.gserviceaccount.com"},"scopes":["https://www.googleapis.com/auth/cloud-platform"]}}]`,
+			want:       `[]`,
+			wantReasons: []string{
+				`transforms[0] (gcp_auth): config sets impersonate_service_account`,
+			},
+		},
+		{
 			name:       "drops gcp_id_token with a file keyfile",
 			transforms: `[{"name":"gcp_id_token","config":{"keyfile":{"type":"file","path":"/run/sa.json"},"audience":"https://svc.example","rules":[{"host":"svc.example"}]}}]`,
 			want:       `[]`,

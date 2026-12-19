@@ -384,7 +384,7 @@ func parseTokenEndpoint(raw string) (*tokenEndpoint, error) {
 	if path == "" {
 		path = "/"
 	}
-	return &tokenEndpoint{host: hostmatch.StripPort(u.Host), path: path}, nil
+	return &tokenEndpoint{host: hostmatch.ASCIILower(hostmatch.StripPort(u.Host)), path: path}, nil
 }
 
 func (o *OAuth) Name() string { return "oauth_token" }
@@ -453,7 +453,7 @@ func (o *OAuth) matchEntry(req *http.Request) *tokenEntry {
 // endpoints, which the proxy serves with a synthetic token instead of
 // forwarding.
 func (o *OAuth) matchesTokenEndpoint(req *http.Request) bool {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	var path string
 	if req.URL != nil {
 		path = req.URL.Path

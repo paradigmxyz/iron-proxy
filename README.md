@@ -333,7 +333,9 @@ Unmatched requests get a `403 Forbidden`.
 
 Domain patterns use glob matching: `*.example.com` matches any subdomain and
 `example.com` itself. Matching is ASCII case-insensitive; write
-internationalized domains in their punycode (`xn--`) form. Requests whose host
+internationalized domains in their punycode (`xn--`) form. Rules also accept
+optional `ports` (e.g. `ports: [443]`), `methods`, and `paths`; when `ports` is
+omitted, any port matches. Requests whose host
 is not plain ASCII or carries an IPv6 zone identifier, whose path contains `.`
 or `..` segments (including `..;` and `..\` forms), or whose request target is
 not origin-form or absolute-form are rejected with `400 Bad Request` before any
@@ -483,6 +485,11 @@ values before forwarding upstream. You control where it looks:
 - **`require`:** when `true`, requests to a matching host that do **not** contain
   the proxy token are rejected with 403. This prevents a compromised workload
   from bypassing the secret-swap mechanism with alternative credentials. Default: `false`.
+  The one exception is the synthetic CONNECT the proxy evaluates before opening
+  a MITM tunnel. That request never carries the proxy token, so `require` lets
+  it pass and does not resolve the secret for it. Every request inside the
+  tunnel is checked again and is still rejected without the token. In `sni-only`
+  mode nothing inside the tunnel is inspected, so that CONNECT stays rejected.
 - **`hosts`:** restrict swapping to specific domains or CIDRs.
 
 Query parameters are always scanned.
@@ -540,6 +547,18 @@ Secret sources:
   `region`, `with_decryption`, `ttl`, and `failure_ttl` are supported.
   `with_decryption` defaults to `true`, which is the expected setting for
   `SecureString` parameters.
+- **`gcp_sm`:** reads a secret version from Google Cloud Secret Manager. Specify
+  either a full resource name in `secret` (such as
+  `projects/my-project/secrets/my-secret/versions/latest`,
+  `projects/my-project/secrets/my-secret`, or a regional resource name
+  `projects/my-project/locations/us-central1/secrets/my-secret/versions/latest`)
+  or `project` + `secret` (with optional `location` for regional secrets and
+  optional `version`, defaulting to `latest`). Authenticate using a service
+  account JSON keyfile (`keyfile_path` or a nested `keyfile` secret source) or
+  Workload Identity / Application Default Credentials
+  (`credentials_provider: { type: workload_identity }`, which is also the
+  default when no credential option is set). Optional `ttl` and `failure_ttl`
+  are supported.
 - **`vault_kv`:** reads the secret map at `path` from the Vault KV engine mounted
   at `mount`. `kv_version` may be `1` or `2` and defaults to `2`. The map is
   returned as JSON; set `json_key` to select one top-level string field. The
@@ -780,7 +799,9 @@ All protocols go through the same transform pipeline as regular HTTP/HTTPS
 requests. Absolute-form HTTP requests are handled by the normal HTTP proxy
 path. For CONNECT and SOCKS5, the proxy evaluates a synthetic CONNECT request
 against your allowlist and secrets transforms, so tunnel connections are
-subject to the same default-deny policy.
+subject to the same default-deny policy. The allowlist checks this synthetic
+CONNECT against hosts, CIDRs, and ports only. Method and path restrictions of a
+rule apply to the requests inside the tunnel.
 
 After the CONNECT or SOCKS5 handshake, the proxy peeks at the first byte to
 detect the inner protocol:
@@ -1289,7 +1310,7 @@ config, must be one of `control_plane`, `tenant_token`, `1password`,
 `1password_connect`, `aws_sm`, or `aws_ssm`; the only credentials provider
 tenants may use is `workload_identity`. Any other type — `env`, `file`,
 `vault_kv`, judge providers, or a type added later — is dropped, as is any
-transform config with a GCP `keyfile_path`. For `oauth_token`, only the
+transform config with a GCP `keyfile_path` or `impersonate_service_account`. For `oauth_token`, only the
 offending token entries are dropped. Checks read exact keys, and kept entries
 are re-encoded from what was checked, so duplicate or case-variant keys cannot
 slip a different source past the check.

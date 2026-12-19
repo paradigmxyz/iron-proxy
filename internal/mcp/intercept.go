@@ -203,8 +203,15 @@ func (p *Policy) WrapResponseBody(server *Server, contentType string, body io.Re
 		return nil, fmt.Errorf("mcp: closing upstream response body: %w", closeErr)
 	}
 
-	filtered, err := filterJSONResponseBody(raw, allowed, trace)
+	filtered, _, err := filterJSONResponseBody(raw, allowed, trace)
 	if err != nil {
+		if trace != nil {
+			trace.Append(Message{
+				Direction: DirectionResponse,
+				Decision:  DecisionAllow,
+				Reason:    ReasonMalformedJSONRPC,
+			})
+		}
 		return transform.NewBufferedBodyFromBytes(raw), nil
 	}
 	return transform.NewBufferedBodyFromBytes(filtered), nil
@@ -230,15 +237,15 @@ func unwrapBufferedBody(body io.ReadCloser) io.ReadCloser {
 // responses whose id was previously recorded as a tools/list request are
 // rewritten; other results are emitted unchanged so a tools/call result that
 // happens to contain a tools array is left alone.
-func filterJSONResponseBody(raw []byte, allowed map[string]bool, trace *Trace) ([]byte, error) {
-	trimmed := bytes.TrimSpace(raw)
+func filterJSONResponseBody(raw []byte, allowed map[string]bool, trace *Trace) ([]byte, bool, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, utf8BOM))
 	if len(trimmed) == 0 {
-		return raw, nil
+		return raw, false, nil
 	}
 	if trimmed[0] == '[' {
 		var batch []rpcMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		changed := false
 		for i := range batch {
@@ -252,13 +259,14 @@ func filterJSONResponseBody(raw []byte, allowed map[string]bool, trace *Trace) (
 			}
 		}
 		if !changed {
-			return raw, nil
+			return raw, false, nil
 		}
-		return json.Marshal(batch)
+		out, err := json.Marshal(batch)
+		return out, err == nil, err
 	}
 	var single rpcMessage
 	if err := json.Unmarshal(trimmed, &single); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	removed := 0
 	if trace.isToolsListResponse(single.ID) {
@@ -266,9 +274,10 @@ func filterJSONResponseBody(raw []byte, allowed map[string]bool, trace *Trace) (
 	}
 	appendResponseAudit(trace, single, removed)
 	if removed == 0 {
-		return raw, nil
+		return raw, false, nil
 	}
-	return json.Marshal(single)
+	out, err := json.Marshal(single)
+	return out, err == nil, err
 }
 
 // filterMessageInPlace mutates msg.Result if its tools array contains entries
@@ -314,12 +323,13 @@ func appendResponseAudit(trace *Trace, msg rpcMessage, filtered int) {
 // streamSSE flush loop; each Read consumes one upstream event and copies
 // the rewritten (or pass-through) bytes into the caller's buffer.
 type sseFilter struct {
-	upstream io.ReadCloser
-	br       *bufio.Reader
-	allowed  map[string]bool
-	trace    *Trace
-	pending  []byte
-	done     bool
+	upstream    io.ReadCloser
+	br          *bufio.Reader
+	allowed     map[string]bool
+	trace       *Trace
+	pending     []byte
+	bomStripped bool
+	done        bool
 }
 
 func newSSEFilter(upstream io.ReadCloser, allowed map[string]bool, trace *Trace) io.ReadCloser {
@@ -332,6 +342,10 @@ func newSSEFilter(upstream io.ReadCloser, allowed map[string]bool, trace *Trace)
 }
 
 func (f *sseFilter) Read(p []byte) (int, error) {
+	if !f.bomStripped {
+		f.bomStripped = true
+		stripLeadingBOM(f.br)
+	}
 	for len(f.pending) == 0 {
 		if f.done {
 			return 0, io.EOF
@@ -367,27 +381,25 @@ func (f *sseFilter) rewriteEvent(ev *sseEvent) []byte {
 	if len(payload) == 0 {
 		return ev.raw
 	}
-	trimmed := bytes.TrimSpace(payload)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(payload, utf8BOM))
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return ev.raw
 	}
-	var msg rpcMessage
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return ev.raw
-	}
-	removed := 0
-	if f.trace.isToolsListResponse(msg.ID) {
-		_, removed = filterMessageInPlace(&msg, f.allowed)
-	}
-	appendResponseAudit(f.trace, msg, removed)
-	if removed == 0 {
-		return ev.raw
-	}
-	newPayload, err := json.Marshal(msg)
+	filtered, changed, err := filterJSONResponseBody(trimmed, f.allowed, f.trace)
 	if err != nil {
+		if f.trace != nil {
+			f.trace.Append(Message{
+				Direction: DirectionResponse,
+				Decision:  DecisionAllow,
+				Reason:    ReasonMalformedJSONRPC,
+			})
+		}
 		return ev.raw
 	}
-	return ev.rewriteData(newPayload)
+	if !changed {
+		return ev.raw
+	}
+	return ev.rewriteData(filtered)
 }
 
 func (f *sseFilter) Close() error {

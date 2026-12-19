@@ -29,6 +29,7 @@ transforms:
         type: "openai"
         model: "gpt-5.4-nano"
         api_key_env: "OPENAI_API_KEY"
+        base_url: "{{.LLMBaseURL}}"
         max_tokens: 128
       prompt: |
         Inspect the request body. DENY the request if the body contains

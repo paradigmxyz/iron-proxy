@@ -2,16 +2,19 @@ package hostmatch
 
 import (
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
-// RuleConfig is the YAML-decoded form of a host/method/path matching rule.
+// RuleConfig is the YAML-decoded form of a host/method/path/port matching rule.
 type RuleConfig struct {
 	Host    string   `yaml:"host,omitempty"`
 	CIDR    string   `yaml:"cidr,omitempty"`
 	Methods []string `yaml:"methods,omitempty"`
 	Paths   []string `yaml:"paths,omitempty"`
+	Ports   []int    `yaml:"ports,omitempty"`
 	// RequireTLS limits the rule to requests that arrived inside TLS (a
 	// MITM'd or direct HTTPS request). A plain-HTTP request never matches.
 	// Set it on rules that inject a credential, so the credential is never
@@ -26,16 +29,55 @@ type Rule struct {
 	Matcher    *Matcher
 	Methods    map[string]bool // nil = all methods
 	Paths      []string        // nil = all paths
+	Ports      map[int]bool    // nil = all ports
 	RequireTLS bool            // true = plain-HTTP requests never match
 }
 
+// MatchesHostAndPort returns true if req matches this rule's host/CIDR and
+// port conditions, ignoring method, path, and require_tls. Used for tunnel
+// preflight checks where the synthetic CONNECT carries the destination host
+// and port but not the inner request's method or path.
+func (r *Rule) MatchesHostAndPort(req *http.Request) bool {
+	if !r.matchesPort(req) {
+		return false
+	}
+	return r.Matcher.Matches(StripPort(req.Host))
+}
+
 // MatchesRequest returns true if req matches this rule, including the
-// require_tls condition.
+// require_tls and port conditions.
 func (r *Rule) MatchesRequest(req *http.Request) bool {
 	if r.RequireTLS && req.TLS == nil {
 		return false
 	}
+	if !r.matchesPort(req) {
+		return false
+	}
 	return r.matches(StripPort(req.Host), req.Method, req.URL.Path)
+}
+
+func (r *Rule) matchesPort(req *http.Request) bool {
+	if r.Ports == nil {
+		return true
+	}
+	port, ok := requestPort(req)
+	return ok && r.Ports[port]
+}
+
+// requestPort extracts the effective destination port from req.Host, falling
+// back to 443 for TLS requests and 80 for plain HTTP when no port is present.
+func requestPort(req *http.Request) (int, bool) {
+	if _, portStr, err := net.SplitHostPort(req.Host); err == nil {
+		p, convErr := strconv.ParseUint(portStr, 10, 16)
+		if convErr != nil || p < 1 {
+			return 0, false
+		}
+		return int(p), true
+	}
+	if req.TLS != nil {
+		return 443, true
+	}
+	return 80, true
 }
 
 // matches returns true if host, method and path match this rule. It does not
@@ -113,6 +155,15 @@ func compileRules(configs []RuleConfig, prefix string) ([]Rule, error) {
 		if len(rc.Paths) > 0 {
 			r.Paths = rc.Paths
 		}
+		if len(rc.Ports) > 0 {
+			r.Ports = make(map[int]bool, len(rc.Ports))
+			for _, port := range rc.Ports {
+				if port < 1 || port > 65535 {
+					return nil, fmt.Errorf("%s: rules[%d]: port %d must be between 1 and 65535", prefix, i, port)
+				}
+				r.Ports[port] = true
+			}
+		}
 
 		rules = append(rules, r)
 	}
@@ -127,6 +178,17 @@ func isWildcard(methods []string) bool {
 func MatchAnyRule(rules []Rule, req *http.Request) bool {
 	for _, r := range rules {
 		if r.MatchesRequest(req) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchAnyRuleHostAndPort returns true if the request matches any rule's
+// host/CIDR and port conditions, ignoring method, path, and require_tls.
+func MatchAnyRuleHostAndPort(rules []Rule, req *http.Request) bool {
+	for _, r := range rules {
+		if r.MatchesHostAndPort(req) {
 			return true
 		}
 	}

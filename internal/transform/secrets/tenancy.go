@@ -131,6 +131,10 @@ func restrictTransformEntries(raw json.RawMessage) (json.RawMessage, []string, e
 			reasons = append(reasons, fmt.Sprintf("transforms[%d] (%s): config sets keyfile_path", i, meta.Name))
 			continue
 		}
+		if configHasKey(cfg, "impersonate_service_account") {
+			reasons = append(reasons, fmt.Sprintf("transforms[%d] (%s): config sets impersonate_service_account", i, meta.Name))
+			continue
+		}
 
 		if meta.Name == "oauth_token" {
 			tokens, _ := cfg["tokens"].([]any)
