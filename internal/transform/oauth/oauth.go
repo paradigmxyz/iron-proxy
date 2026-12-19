@@ -31,7 +31,6 @@ import (
 	"net/url"
 	"sync"
 
-	"golang.org/x/oauth2"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
@@ -158,7 +157,7 @@ type tokenEntry struct {
 	// resolved values, so plaintext secrets aren't retained on the entry.
 	mu          sync.Mutex
 	fingerprint [32]byte
-	tokenSource oauth2.TokenSource
+	tokenSource *contextTokenSource
 }
 
 // tokenEndpoint is a host+path pair that, when matched by an inbound request,
