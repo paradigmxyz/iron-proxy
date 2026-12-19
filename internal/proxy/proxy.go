@@ -527,7 +527,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	bodyLimits := pl.BodyLimits()
 	// Wrap request body for lazy buffering by transforms.
-	r.Body = transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
+	origReqBody := transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
+	r.Body = origReqBody
+	defer origReqBody.Close()
 
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
@@ -659,7 +661,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	if reqBodyLen >= 0 {
 		upstreamReq.ContentLength = int64(reqBodyLen)
 	} else {
-		upstreamReq.ContentLength = r.ContentLength
+		upstreamReq.ContentLength = reqBody.ForwardedLength(r.ContentLength)
 	}
 
 	var replayBody []byte

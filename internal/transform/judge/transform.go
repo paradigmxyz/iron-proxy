@@ -266,8 +266,15 @@ func readCappedBody(req *http.Request) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	truncated := false
+	if bb, ok := req.Body.(*transform.BufferedBody); ok && bb.Truncated() {
+		truncated = true
+	}
 	if len(data) > MaxBodyBytes {
 		data = data[:MaxBodyBytes]
+		truncated = true
+	}
+	if truncated {
 		// The byte-boundary cut may split a multi-byte UTF-8 rune, which would
 		// cause buildEnvelope to omit the entire body as non-UTF-8. Drop up to
 		// UTFMax-1 trailing bytes to land on a rune boundary.
@@ -277,9 +284,8 @@ func readCappedBody(req *http.Request) ([]byte, bool, error) {
 			}
 			data = data[:len(data)-1]
 		}
-		return data, true, nil
 	}
-	return data, false, nil
+	return data, truncated, nil
 }
 
 // capRawOutput bounds audit log output to 2KB per spec.
