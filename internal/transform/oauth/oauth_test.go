@@ -651,6 +651,245 @@ tokens:
 	require.Equal(t, "token_unavailable", tctx.DrainAnnotations()["rejected"])
 }
 
+// When a token refresh is stalled, another caller whose context is canceled or
+// times out must return promptly with its own context error without aborting
+// the shared in-flight refresh or starting another exchange.
+func TestStalledRefreshRespectsCallerCancellation(t *testing.T) {
+	cases := []struct {
+		name    string
+		makeCtx func(t *testing.T) context.Context
+		wantErr error
+	}{
+		{
+			name: "context canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(20*time.Millisecond, cancel)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "context deadline exceeded",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				// Response write errors in a test handler are irrelevant once the test asserts the client outcome.
+				_, _ = w.Write([]byte(`{"access_token":"minted-token","token_type":"Bearer","expires_in":3600}`))
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(unblock)
+
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+			// First caller kicks off the stalled refresh.
+			firstDone := make(chan error, 1)
+			firstReq := newRequest(t, http.MethodGet, "https://api.example.com/v1/first")
+			go func() {
+				res, err := o.TransformRequest(context.Background(), newContext(), firstReq)
+				if err != nil {
+					firstDone <- err
+					return
+				}
+				if res.Action != transform.ActionContinue {
+					firstDone <- fmt.Errorf("unexpected action %v", res.Action)
+					return
+				}
+				firstDone <- nil
+			}()
+
+			<-started
+
+			// Second caller's context cancels while the refresh is stalled.
+			start := time.Now()
+			_, err := o.entries[0].mint(tc.makeCtx(t))
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Less(t, time.Since(start), 2*time.Second, "canceled caller must not wait for tokenEndpointTimeout")
+
+			// A TransformRequest with a canceling context also returns promptly with 502.
+			req2 := newRequest(t, http.MethodGet, "https://api.example.com/v1/second")
+			tctx2 := newContext()
+			start = time.Now()
+			res2, err := o.TransformRequest(tc.makeCtx(t), tctx2, req2)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 2*time.Second)
+			require.Equal(t, transform.ActionReject, res2.Action)
+			require.Equal(t, http.StatusBadGateway, res2.Response.StatusCode)
+			require.Equal(t, "token_unavailable", tctx2.DrainAnnotations()["rejected"])
+
+			// Release the stalled exchange: the first caller must still succeed
+			// and no second exchange may have been started.
+			unblock()
+			require.NoError(t, <-firstDone)
+			require.Equal(t, "Bearer minted-token", firstReq.Header.Get("Authorization"))
+			require.Equal(t, int32(1), calls.Load(), "canceled callers must not trigger extra exchanges")
+		})
+	}
+}
+
+// An already-canceled or already-expired request context must return promptly
+// without hitting the token endpoint.
+func TestAlreadyCanceledContextDoesNotTriggerExchange(t *testing.T) {
+	cases := []struct {
+		name    string
+		makeCtx func(t *testing.T) context.Context
+		wantErr error
+	}{
+		{
+			name: "context canceled",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "context deadline exceeded",
+			makeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTokenServer(t, nil)
+			o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+			_, err := o.entries[0].mint(tc.makeCtx(t))
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, 0, srv.Calls(), "canceled context must not trigger a token exchange")
+
+			req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+			res, err := o.TransformRequest(tc.makeCtx(t), newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionReject, res.Action)
+			require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+			require.Equal(t, 0, srv.Calls(), "canceled request must not trigger a token exchange")
+		})
+	}
+}
+
+// Concurrent callers overlapping during an in-flight refresh share that single
+// exchange and all receive the minted token.
+func TestConcurrentRequestsShareSingleInFlightRefresh(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Response write errors in a test handler are irrelevant once the test asserts the client outcome.
+		_, _ = w.Write([]byte(`{"access_token":"shared-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(unblock)
+
+	o := buildTransformWith(t, `
+tokens:
+  - grant: client_credentials
+    client_id:     {type: env, var: CID}
+    client_secret: {type: env, var: CSECRET}
+    token_endpoint: "`+srv.URL+`/token"
+    require: true
+    rules:
+      - host: "api.example.com"
+`, ccBuilder())
+
+	const n = 10
+	reqs := make([]*http.Request, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		reqs[i] = newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := o.TransformRequest(context.Background(), newContext(), reqs[idx])
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if res.Action != transform.ActionContinue {
+				errs[idx] = fmt.Errorf("unexpected action %v", res.Action)
+			}
+		}(i)
+	}
+
+	<-started
+	// Give the remaining goroutines a brief moment to attach to the in-flight call.
+	time.Sleep(25 * time.Millisecond)
+	unblock()
+	wg.Wait()
+
+	for i := range n {
+		require.NoError(t, errs[i])
+		require.Equal(t, "Bearer shared-token", reqs[i].Header.Get("Authorization"))
+	}
+	require.Equal(t, int32(1), calls.Load(), "all concurrent callers must share one in-flight exchange")
+}
+
 func TestNoMatchingEntryPassesThrough(t *testing.T) {
 	srv := newTokenServer(t, nil)
 	o := buildTransformWith(t, `

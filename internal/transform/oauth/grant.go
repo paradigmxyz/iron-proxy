@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -26,13 +27,79 @@ import (
 // from wedging ReuseTokenSource's single-flight lock indefinitely.
 var tokenEndpointTimeout = 30 * time.Second
 
+// tokenCall represents one in-flight call to an underlying oauth2.TokenSource.
+// tok and err are written before done is closed, so readers waking on <-done
+// observe them without additional synchronization.
+type tokenCall struct {
+	done chan struct{}
+	tok  *oauth2.Token
+	err  error
+}
+
+// contextTokenSource wraps an oauth2.TokenSource so that at most one refresh
+// runs at a time in a goroutine detached from any single request's context
+// (bounded by tokenEndpointTimeout), while waiting callers abort immediately
+// with ctx.Err() when their own context is canceled.
+type contextTokenSource struct {
+	ts oauth2.TokenSource
+
+	mu     sync.Mutex
+	tok    *oauth2.Token
+	flight *tokenCall
+}
+
+func newContextTokenSource(ts oauth2.TokenSource) *contextTokenSource {
+	return &contextTokenSource{ts: ts}
+}
+
+func (s *contextTokenSource) Token(ctx context.Context) (*oauth2.Token, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	if s.tok.Valid() {
+		tok := s.tok
+		s.mu.Unlock()
+		return tok, nil
+	}
+	call := s.flight
+	if call == nil {
+		call = &tokenCall{done: make(chan struct{})}
+		s.flight = call
+		go func() {
+			tok, err := s.ts.Token()
+			call.tok = tok
+			call.err = err
+			s.mu.Lock()
+			if err == nil {
+				s.tok = tok
+			}
+			s.flight = nil
+			s.mu.Unlock()
+			close(call.done)
+		}()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.tok, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // mint returns a cached or freshly minted access token for the entry.
 func (e *tokenEntry) mint(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	ts, err := e.tokenSourceFor(ctx)
 	if err != nil {
 		return "", err
 	}
-	tok, err := ts.Token()
+	tok, err := ts.Token(ctx)
 	if err != nil {
 		return "", fmt.Errorf("minting %s access token: %w", e.grant, err)
 	}
@@ -42,10 +109,10 @@ func (e *tokenEntry) mint(ctx context.Context) (string, error) {
 	return tok.AccessToken, nil
 }
 
-// tokenSourceFor returns the entry's oauth2.TokenSource, rebuilding it when any
-// credential value has changed since it was last built. The returned source
-// caches the access token and single-flights concurrent refreshes.
-func (e *tokenEntry) tokenSourceFor(ctx context.Context) (oauth2.TokenSource, error) {
+// tokenSourceFor returns the entry's cached contextTokenSource, rebuilding it
+// when any credential value has changed since it was last built. The returned
+// source caches the access token and single-flights concurrent refreshes.
+func (e *tokenEntry) tokenSourceFor(ctx context.Context) (*contextTokenSource, error) {
 	// Sources are read outside the lock: each has its own ttl cache, so this is
 	// cheap and returns stable values within the ttl window. Credential bytes
 	// stream straight into the hasher so plaintext secrets aren't held in an
@@ -75,9 +142,10 @@ func (e *tokenEntry) tokenSourceFor(ctx context.Context) (oauth2.TokenSource, er
 	if err != nil {
 		return nil, err
 	}
-	e.tokenSource = ts
+	wrapped := newContextTokenSource(ts)
+	e.tokenSource = wrapped
 	e.fingerprint = fingerprint
-	return ts, nil
+	return wrapped, nil
 }
 
 // resolveCredentials fetches every credential source for the entry, returns
