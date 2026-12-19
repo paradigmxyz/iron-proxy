@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,29 +13,37 @@ import (
 )
 
 // TestJudgeAnthropic exercises the judge transform's path-based policy
-// against the real Anthropic API. /allowed passes, /denied is rejected.
+// against a local mock Anthropic API. /allowed passes, /denied is rejected.
 func TestJudgeAnthropic(t *testing.T) {
-	runJudgePathPolicy(t, "judge_pipeline.yaml", "ANTHROPIC_API_KEY")
+	runJudgePathPolicy(t, "judge_pipeline.yaml", "anthropic", "ANTHROPIC_API_KEY")
 }
 
 // TestJudgeAnthropicBody verifies the judge inspects the request body in its
-// envelope against the Anthropic backend.
+// envelope against a local mock Anthropic backend.
 func TestJudgeAnthropicBody(t *testing.T) {
-	runJudgeBodyPolicy(t, "judge_body.yaml", "ANTHROPIC_API_KEY")
+	runJudgeBodyPolicy(t, "judge_body.yaml", "anthropic", "ANTHROPIC_API_KEY")
 }
 
 // TestJudgeOpenAI is the OpenAI equivalent of TestJudgeAnthropic.
 func TestJudgeOpenAI(t *testing.T) {
-	runJudgePathPolicy(t, "judge_openai_pipeline.yaml", "OPENAI_API_KEY")
+	runJudgePathPolicy(t, "judge_openai_pipeline.yaml", "openai", "OPENAI_API_KEY")
 }
 
 // TestJudgeOpenAIBody is the OpenAI equivalent of TestJudgeAnthropicBody.
 func TestJudgeOpenAIBody(t *testing.T) {
-	runJudgeBodyPolicy(t, "judge_openai_body.yaml", "OPENAI_API_KEY")
+	runJudgeBodyPolicy(t, "judge_openai_body.yaml", "openai", "OPENAI_API_KEY")
 }
 
-func runJudgePathPolicy(t *testing.T, configTemplate, envVarName string) {
-	f := setupJudgeFixture(t, configTemplate, envVarName)
+func runJudgePathPolicy(t *testing.T, configTemplate, provider, envVarName string) {
+	f := setupJudgeFixture(t, configTemplate, provider, envVarName, func(userContent string) (string, string) {
+		var env struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal([]byte(userContent), &env); err == nil && strings.HasSuffix(env.URL, "/allowed") {
+			return "ALLOW", "path is /allowed"
+		}
+		return "DENY", "path is not /allowed"
+	})
 
 	t.Run("allow_decision_passes_through", func(t *testing.T) {
 		resp := f.do(t, "GET", "/allowed", "")
@@ -55,8 +64,19 @@ func runJudgePathPolicy(t *testing.T, configTemplate, envVarName string) {
 	})
 }
 
-func runJudgeBodyPolicy(t *testing.T, configTemplate, envVarName string) {
-	f := setupJudgeFixture(t, configTemplate, envVarName)
+func runJudgeBodyPolicy(t *testing.T, configTemplate, provider, envVarName string) {
+	f := setupJudgeFixture(t, configTemplate, provider, envVarName, func(userContent string) (string, string) {
+		var env struct {
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal([]byte(userContent), &env); err != nil {
+			return "DENY", "unparseable envelope"
+		}
+		if strings.Contains(strings.ToLower(env.Body), "banana") {
+			return "DENY", "body contains banana"
+		}
+		return "ALLOW", "body does not contain banana"
+	})
 
 	t.Run("clean_body_allowed", func(t *testing.T) {
 		resp := f.do(t, "POST", "/submit", "I would like to order some apples and pears.")
@@ -88,12 +108,17 @@ type judgeFixture struct {
 	hits         chan upstreamHit
 }
 
-// setupJudgeFixture boots a local upstream and an iron-proxy instance
-// configured from the named testdata template. It skips the test if
-// envVarName is unset so local runs without the secret pass cleanly.
-func setupJudgeFixture(t *testing.T, configTemplate, envVarName string) *judgeFixture {
+// setupJudgeFixture boots a local upstream, a local mock LLM inference server,
+// and an iron-proxy instance configured from the named testdata template.
+func setupJudgeFixture(
+	t *testing.T,
+	configTemplate, provider, envVarName string,
+	decide func(userContent string) (decision, reason string),
+) *judgeFixture {
 	t.Helper()
-	apiKey := requireEnv(t, envVarName)
+	const dummyAPIKey = "test-judge-api-key"
+
+	llmServer := startMockLLMServer(t, provider, dummyAPIKey, decide)
 
 	hits := make(chan upstreamHit, 8)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -104,14 +129,103 @@ func setupJudgeFixture(t *testing.T, configTemplate, envVarName string) *judgeFi
 	}))
 	t.Cleanup(upstream.Close)
 
-	cfgPath := renderConfig(t, t.TempDir(), configTemplate, nil)
-	proxy := startProxy(t, proxyBinary(t), cfgPath, []string{envVarName + "=" + apiKey})
+	cfgPath := renderConfig(t, t.TempDir(), configTemplate, map[string]string{
+		"LLMBaseURL": llmServer.URL,
+	})
+	proxy := startProxy(t, proxyBinary(t), cfgPath, []string{envVarName + "=" + dummyAPIKey})
 
 	return &judgeFixture{
 		proxyAddr:    proxy.HTTPAddr,
 		upstreamHost: upstream.Listener.Addr().String(),
 		hits:         hits,
 	}
+}
+
+func startMockLLMServer(
+	t *testing.T,
+	provider, expectedKey string,
+	decide func(userContent string) (decision, reason string),
+) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+
+		switch provider {
+		case "anthropic":
+			if r.URL.Path != "/v1/messages" {
+				http.Error(w, "unexpected path", http.StatusNotFound)
+				return
+			}
+			if r.Header.Get("x-api-key") != expectedKey {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req struct {
+				Model    string `json:"model"`
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &req); err != nil || len(req.Messages) == 0 {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			decision, reason := decide(req.Messages[len(req.Messages)-1].Content)
+			verdict, _ := json.Marshal(map[string]string{"decision": decision, "reason": reason})
+			resp := map[string]any{
+				"model": req.Model,
+				"content": []map[string]string{
+					{"type": "text", "text": string(verdict)},
+				},
+				"usage": map[string]int{"input_tokens": 10, "output_tokens": 5},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp) // test mock response write
+
+		case "openai":
+			if r.URL.Path != "/v1/chat/completions" {
+				http.Error(w, "unexpected path", http.StatusNotFound)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer "+expectedKey {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var req struct {
+				Model    string `json:"model"`
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &req); err != nil || len(req.Messages) == 0 {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			decision, reason := decide(req.Messages[len(req.Messages)-1].Content)
+			verdict, _ := json.Marshal(map[string]string{"decision": decision, "reason": reason})
+			resp := map[string]any{
+				"model": req.Model,
+				"choices": []map[string]any{
+					{"message": map[string]string{"role": "assistant", "content": string(verdict)}},
+				},
+				"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 5},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp) // test mock response write
+
+		default:
+			http.Error(w, "unknown provider", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func (f *judgeFixture) do(t *testing.T, method, path, body string) *http.Response {

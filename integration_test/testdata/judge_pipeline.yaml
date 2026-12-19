@@ -29,6 +29,7 @@ transforms:
         type: "anthropic"
         model: "claude-haiku-4-5-20251001"
         api_key_env: "ANTHROPIC_API_KEY"
+        base_url: "{{.LLMBaseURL}}"
         max_tokens: 128
       prompt: |
         Apply this policy to the HTTP request:
