@@ -97,6 +97,12 @@ func (s *Server) Shutdown(_ context.Context) error {
 }
 
 func (s *Server) handle(conn net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("postgres session panic", slog.Any("panic", r))
+			_ = conn.Close() // best-effort close after panic
+		}
+	}()
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetKeepAlive(true)
 		_ = tcp.SetKeepAlivePeriod(30 * time.Second)

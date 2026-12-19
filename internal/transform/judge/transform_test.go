@@ -370,3 +370,17 @@ provider:
 	require.NoError(t, err)
 	require.Equal(t, "my-judge", tr.Name())
 }
+
+func TestReadCappedBody_GlobalLimitTruncation(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/submit", nil)
+	req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader("benign-prefix-and-uninspected-tail")), 13)
+
+	data, truncated, err := readCappedBody(req)
+	require.NoError(t, err)
+	require.Equal(t, "benign-prefix", string(data))
+	require.True(t, truncated)
+
+	raw, err := buildEnvelope(req, data, truncated)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "body truncated")
+}

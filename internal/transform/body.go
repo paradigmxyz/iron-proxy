@@ -15,12 +15,13 @@ import (
 // original reader directly — avoiding buffering for the final response write
 // or upstream send.
 //
-// A maxBytes of 0 means unlimited; when the limit is exceeded the body is
-// truncated silently.
+// A maxBytes of 0 means unlimited. When the limit is reached, transforms see
+// only the first maxBytes, and StreamingReader() forwards the rest.
 type BufferedBody struct {
 	once     sync.Once
-	mu       sync.Mutex // protects pos only
+	mu       sync.Mutex // protects original, rest, data, and pos
 	original io.ReadCloser
+	rest     io.ReadCloser // bytes beyond maxBytes, unread by transforms
 	data     []byte
 	pos      int
 	maxBytes int64
@@ -65,15 +66,64 @@ func (b *BufferedBody) Read(p []byte) (int, error) {
 func (b *BufferedBody) buffer() error {
 	var err error
 	b.once.Do(func() {
-		var r io.Reader = b.original
+		b.mu.Lock()
+		orig := b.original
+		b.mu.Unlock()
+		if orig == nil {
+			return
+		}
+		var r io.Reader = orig
 		if b.maxBytes > 0 {
 			r = io.LimitReader(r, b.maxBytes)
 		}
-		b.data, err = io.ReadAll(r)
-		b.original.Close()
+		data, readErr := io.ReadAll(r)
+		err = readErr
+		var rest io.ReadCloser
+		if err == nil && b.maxBytes > 0 && int64(len(data)) == b.maxBytes {
+			rest = orig
+		} else {
+			_ = orig.Close() // body already consumed or errored
+		}
+		b.mu.Lock()
+		b.data = data
+		b.rest = rest
 		b.original = nil
+		b.mu.Unlock()
 	})
 	return err
+}
+
+// Truncated reports whether buffering reached maxBytes and retained unread
+// bytes beyond the buffered prefix.
+func (b *BufferedBody) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rest != nil
+}
+
+// ReplaceBuffered replaces the bytes transforms can see and rewinds the body.
+// Bytes beyond maxBytes are kept and still forwarded after data.
+func (b *BufferedBody) ReplaceBuffered(data []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = data
+	b.pos = 0
+}
+
+// ForwardedLength returns the length StreamingReader will produce for a body
+// the client declared as declared bytes. Call it only when Len returns -1.
+func (b *BufferedBody) ForwardedLength(declared int64) int64 {
+	b.mu.Lock()
+	rest := b.rest
+	n := int64(len(b.data))
+	b.mu.Unlock()
+	if rest == nil || declared < 0 {
+		return declared
+	}
+	if declared < b.maxBytes {
+		return -1
+	}
+	return declared - b.maxBytes + n
 }
 
 // Reset rewinds the read position to the beginning so the body can be
@@ -87,23 +137,33 @@ func (b *BufferedBody) Reset() {
 // StreamingReader returns a reader for the final output (response write or
 // upstream send). If the body was never read by a transform, this returns the
 // original reader directly — no buffering occurs. If the body was buffered,
-// returns a reader over the buffer from the current position.
+// returns a reader over the buffer from the current position, followed by any
+// bytes beyond maxBytes.
 func (b *BufferedBody) StreamingReader() io.Reader {
+	b.mu.Lock()
 	if b.original != nil {
 		r := b.original
 		b.original = nil
+		b.mu.Unlock()
 		return r
 	}
-	b.mu.Lock()
+	data := b.data
 	pos := b.pos
+	rest := b.rest
 	b.mu.Unlock()
-	return bytes.NewReader(b.data[pos:])
+	buffered := bytes.NewReader(data[pos:])
+	if rest != nil {
+		return io.MultiReader(buffered, rest)
+	}
+	return buffered
 }
 
 // Len returns the total size of the buffered body, or -1 if the body has not
-// been buffered yet.
+// been buffered yet or bytes beyond maxBytes may remain.
 func (b *BufferedBody) Len() int {
-	if b.original != nil {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.original != nil || b.rest != nil {
 		return -1
 	}
 	return len(b.data)
@@ -111,10 +171,17 @@ func (b *BufferedBody) Len() int {
 
 // Close closes the underlying reader if it has not been consumed.
 func (b *BufferedBody) Close() error {
-	if b.original != nil {
-		err := b.original.Close()
-		b.original = nil
-		return err
+	b.mu.Lock()
+	orig := b.original
+	b.original = nil
+	rest := b.rest
+	b.rest = nil
+	b.mu.Unlock()
+	if orig != nil {
+		return orig.Close()
+	}
+	if rest != nil {
+		return rest.Close()
 	}
 	return nil
 }

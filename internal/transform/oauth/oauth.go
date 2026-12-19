@@ -31,7 +31,6 @@ import (
 	"net/url"
 	"sync"
 
-	"golang.org/x/oauth2"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
@@ -158,7 +157,7 @@ type tokenEntry struct {
 	// resolved values, so plaintext secrets aren't retained on the entry.
 	mu          sync.Mutex
 	fingerprint [32]byte
-	tokenSource oauth2.TokenSource
+	tokenSource *contextTokenSource
 }
 
 // tokenEndpoint is a host+path pair that, when matched by an inbound request,
@@ -221,7 +220,7 @@ func buildEntry(tc tokenEntryConfig, logger *slog.Logger, buildSource sourceBuil
 		return nil, nil, err
 	}
 
-	rules, err := hostmatch.CompileRules(tc.Rules, "rules")
+	rules, err := hostmatch.CompileRulesAllowRequireTLS(tc.Rules, "rules")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -384,7 +383,7 @@ func parseTokenEndpoint(raw string) (*tokenEndpoint, error) {
 	if path == "" {
 		path = "/"
 	}
-	return &tokenEndpoint{host: hostmatch.StripPort(u.Host), path: path}, nil
+	return &tokenEndpoint{host: hostmatch.ASCIILower(hostmatch.StripPort(u.Host)), path: path}, nil
 }
 
 func (o *OAuth) Name() string { return "oauth_token" }
@@ -453,7 +452,7 @@ func (o *OAuth) matchEntry(req *http.Request) *tokenEntry {
 // endpoints, which the proxy serves with a synthetic token instead of
 // forwarding.
 func (o *OAuth) matchesTokenEndpoint(req *http.Request) bool {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	var path string
 	if req.URL != nil {
 		path = req.URL.Path

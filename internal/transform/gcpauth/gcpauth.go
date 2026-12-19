@@ -10,7 +10,9 @@
 //     The "workload_identity" type defers to Google Application Default
 //     Credentials, which resolves GKE Workload Identity via the metadata
 //     server, GOOGLE_APPLICATION_CREDENTIALS keyfiles, and Workload Identity
-//     Federation external_account JSON.
+//     Federation external_account JSON. Setting impersonate_service_account
+//     uses those ADC credentials to mint short-lived access tokens for the
+//     target service account via the IAM Credentials API.
 //
 // Token minting, caching, and refresh are delegated to
 // golang.org/x/oauth2/google — the same code path the official GCP SDKs use.
@@ -112,7 +114,7 @@ func newFromConfig(c config, logger *slog.Logger, readFile func(string) ([]byte,
 	if hasProvider && c.Subject != "" {
 		return nil, fmt.Errorf("gcp_auth: \"subject\" cannot be combined with \"credentials_provider\" (only keyfile sources support domain-wide delegation)")
 	}
-	rules, err := hostmatch.CompileRules(c.Rules, "gcp_auth")
+	rules, err := hostmatch.CompileRulesAllowRequireTLS(c.Rules, "gcp_auth")
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +147,9 @@ func newFromConfig(c config, logger *slog.Logger, readFile func(string) ([]byte,
 			return tokenSourceFromKeyfile(ctx, []byte(v), scopes, subject)
 		}
 	case hasProvider:
+		if err := validateCredentialsProvider(c.CredentialsProvider); err != nil {
+			return nil, fmt.Errorf("gcp_auth: %w", err)
+		}
 		providerNode := c.CredentialsProvider
 		scopes := c.Scopes
 		tsLoader = func(ctx context.Context) (oauth2.TokenSource, string, error) {
@@ -176,7 +181,7 @@ func tokenSourceFromKeyfile(ctx context.Context, keyJSON []byte, scopes []string
 	if err := json.Unmarshal(keyJSON, &meta); err == nil {
 		email = meta.ClientEmail
 	}
-	return cfg.TokenSource(ctx), email, nil
+	return cfg.TokenSource(withOutboundHTTPClient(ctx)), email, nil
 }
 
 func (g *GCPAuth) Name() string { return "gcp_auth" }
@@ -222,7 +227,12 @@ func (g *GCPAuth) mintToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tok, err := ts.Token()
+	var tok *oauth2.Token
+	if cts, ok := ts.(contextTokenSource); ok {
+		tok, err = cts.TokenContext(ctx)
+	} else {
+		tok, err = ts.Token()
+	}
 	if err != nil {
 		return "", fmt.Errorf("minting GCP access token: %w", err)
 	}
@@ -252,7 +262,7 @@ func (g *GCPAuth) loadTokenSource(ctx context.Context) (oauth2.TokenSource, erro
 // keyfiles (oauth2.googleapis.com/token) and the GCE/GKE metadata server
 // endpoints clients hit when they believe they are running on GCP.
 func isTokenEndpoint(req *http.Request) bool {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	var path string
 	if req.URL != nil {
 		path = req.URL.Path

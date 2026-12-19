@@ -5,6 +5,7 @@ package transform
 import (
 	"context"
 	"crypto/x509"
+	"github.com/ironsh/iron-proxy/internal/tenant"
 	"log/slog"
 	"net/http"
 	"time"
@@ -59,6 +60,10 @@ const (
 	// from a peeked TLS ClientHello SNI. Method, path, headers, and body are
 	// all empty; transforms that depend on them cannot function.
 	ModeSNIOnly
+
+	// ModeSSH means the event came from the SSH listener. Method carries the
+	// SSH operation and Path its detail (route, command, or subsystem).
+	ModeSSH
 )
 
 // String returns the canonical string form of the mode.
@@ -68,6 +73,8 @@ func (m Mode) String() string {
 		return "mitm"
 	case ModeSNIOnly:
 		return "sni-only"
+	case ModeSSH:
+		return "ssh"
 	default:
 		return "unknown"
 	}
@@ -80,6 +87,12 @@ type TransformContext struct {
 	Logger     *slog.Logger
 	Mode       Mode
 	Tunnel     *TunnelInfo
+
+	// TunnelPreflight is true while the proxy evaluates the synthetic CONNECT
+	// request that decides whether a tunnel may be established (see
+	// proxy.tunnelTransformCheck). Requests inside the tunnel run through the
+	// pipeline again with TunnelPreflight false.
+	TunnelPreflight bool
 
 	// BodyCapture is the side channel a body_capture transform uses to
 	// communicate captured request body bytes out of the pipeline. The proxy
@@ -99,11 +112,22 @@ type TunnelInfo struct {
 	// Target is the host:port from the CONNECT request or SOCKS5 target.
 	Target string
 
+	// Tenant is the tenant the tunnel was opened for, in tenancy mode; nil
+	// otherwise.
+	Tenant *Tenant
+
 	// RequestTransforms are the traces from the CONNECT/SOCKS5 request
 	// pipeline, in the order the transforms ran. Inner request transforms and
 	// audit consume this to attribute tunnel-level annotations to the
 	// transform that produced them.
 	RequestTransforms []TransformTrace
+}
+
+// Tenant is a tenant in tenancy mode: its verified token and the pipeline
+// built from the config the control plane returned for it.
+type Tenant struct {
+	Token    *tenant.Token
+	Pipeline *Pipeline
 }
 
 // Annotate attaches audit metadata to the current transform's trace.
@@ -138,6 +162,10 @@ type PipelineResult struct {
 	StatusCode int
 
 	Tunnel *TunnelInfo
+
+	// Tenant is the verified tenant token the request was served for, in
+	// tenancy mode; nil otherwise. Audit renders its subject and ID only.
+	Tenant *tenant.Token
 
 	RequestTransforms  []TransformTrace
 	ResponseTransforms []TransformTrace
