@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -302,4 +303,22 @@ func TestClassifyMutationFacts(t *testing.T) {
 			require.Equalf(t, tt.discard, op.Discard, "Classify(%q).Discard", tt.sql)
 		})
 	}
+}
+
+func TestClassifyDeepExpressionRecoversFromParserPanic(t *testing.T) {
+	sql := "SELECT 1" + strings.Repeat("+1", 10000)
+
+	var (
+		allowed bool
+		reason  RejectReason
+	)
+	require.NotPanics(t, func() {
+		allowed, reason = ClassifyClientStatement(sql, nil)
+	})
+	require.False(t, allowed)
+	require.Equal(t, RejectParseError, reason)
+	require.Equal(t, OpParseError, Classify(sql).Kind)
+
+	// Verify the parser remains usable on an uncached query after recovering from a trap.
+	require.Equal(t, OpOther, Classify("SELECT 42 /* post-panic */").Kind)
 }

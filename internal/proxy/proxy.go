@@ -18,6 +18,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/responseretry"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/allowlist"
 )
 
 // Proxy is the HTTP/HTTPS proxy server. When Mode is TLSModeMITM, the HTTPS
@@ -183,14 +185,20 @@ func New(opts Options) *Proxy {
 	}
 
 	p.httpServer = &http.Server{
-		Addr:    opts.HTTPAddr,
-		Handler: http.HandlerFunc(p.handleDirectHTTP),
+		Addr:              opts.HTTPAddr,
+		Handler:           http.HandlerFunc(p.handleDirectHTTP),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	p.httpsServer = &http.Server{
-		Addr:      opts.HTTPSAddr,
-		Handler:   http.HandlerFunc(p.handleDirectHTTP),
-		Protocols: new(http.Protocols),
+		Addr:              opts.HTTPSAddr,
+		Handler:           http.HandlerFunc(p.handleDirectHTTP),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		Protocols:         new(http.Protocols),
 		TLSConfig: &tls.Config{
 			GetCertificate: p.getCertificate,
 			NextProtos:     []string{"h2", "http/1.1"},
@@ -310,7 +318,30 @@ func (p *Proxy) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 	if hello.ServerName == "" {
 		return nil, fmt.Errorf("no SNI provided")
 	}
+	if !p.sniHostAllowed(hello.ServerName) {
+		return nil, fmt.Errorf("SNI host %q not allowed", hello.ServerName)
+	}
 	return p.certCache.GetOrCreate(hello.ServerName)
+}
+
+// sniHostAllowed checks whether serverName matches any allowlist transform in
+// the loaded pipeline (non-tenancy mode). When no allowlist is configured or in
+// tenancy mode (where policy is per-tenant), it returns true so cert minting
+// proceeds normally.
+func (p *Proxy) sniHostAllowed(serverName string) bool {
+	if p.tenancy != nil || p.pipeline == nil {
+		return true
+	}
+	pl := p.pipeline.Load()
+	if pl == nil {
+		return true
+	}
+	for _, t := range pl.Transforms() {
+		if al, ok := t.(*allowlist.Allowlist); ok && !al.AllowsHost(serverName) {
+			return false
+		}
+	}
+	return true
 }
 
 // beginPipelineRun snapshots the pipeline to run (the tenant's in tenancy
@@ -548,7 +579,35 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// Wrap request body for lazy buffering by transforms.
 	origReqBody := transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
 	r.Body = origReqBody
-	defer origReqBody.Close()
+	defer func() {
+		_ = origReqBody.Close() // best-effort cleanup of client request body
+	}()
+
+	// Snapshot MCP policy once per request so a hot-swap mid-request stays
+	// consistent. For POST requests targeting an MCP server, snapshot the
+	// pre-transform body before secrets (match_body) can swap proxy tokens for
+	// real credentials, then rewind so request transforms see the full body.
+	mcpPolicy := p.mcpPolicy.Load()
+	var preSwapBody []byte
+	var preSwapTruncated bool
+	var hasPreSwapBody bool
+	if mcpPolicy != nil && mcpPolicy.MatchServer(r) != nil && r.Method == http.MethodPost {
+		var readErr error
+		preSwapBody, readErr = io.ReadAll(origReqBody)
+		if readErr != nil {
+			if markIfClientCancel(r, readErr, result) {
+				return
+			}
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = readErr
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		preSwapTruncated = origReqBody.Truncated()
+		hasPreSwapBody = true
+		origReqBody.Reset()
+	}
 
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
@@ -575,9 +634,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 
 	// MCP policy: evaluate the request against any matching MCP server. Runs
-	// after the transform pipeline so allowlist/secrets have already applied.
-	// Snapshot once per request so a hot-swap mid-request stays consistent.
-	mcpPolicy := p.mcpPolicy.Load()
+	// after the transform pipeline so allowlist/secrets have already applied,
+	// using the pre-transform body snapshot so real secrets are never echoed
+	// or logged on denial.
 	var mcpServer *mcp.Server
 	var mcpTrace *mcp.Trace
 	if mcpPolicy != nil {
@@ -585,7 +644,13 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 			mcpServer = s
 			mcpTrace = &mcp.Trace{Server: s.Name}
 			result.MCP = mcpTrace
-			rejectResp, err := mcpPolicy.EvaluateRequest(s, r, mcpTrace)
+			var rejectResp *http.Response
+			var err error
+			if hasPreSwapBody {
+				rejectResp, err = mcpPolicy.EvaluateRequestWithBody(s, r, preSwapBody, preSwapTruncated, mcpTrace)
+			} else {
+				rejectResp, err = mcpPolicy.EvaluateRequest(s, r, mcpTrace)
+			}
 			if err != nil {
 				if markIfClientCancel(r, err, result) {
 					return
@@ -1255,7 +1320,51 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
 }
 
 func (p *Proxy) doUpstream(req *http.Request) (*http.Response, error) {
+	if p.guard != nil && p.transport != nil && p.transport.Proxy != nil {
+		proxyURL, err := p.transport.Proxy(req)
+		if err != nil {
+			return nil, fmt.Errorf("upstream proxy lookup: %w", err)
+		}
+		if proxyURL != nil {
+			if err := p.checkProxiedTarget(req.Context(), req.URL.Hostname()); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return p.transport.RoundTrip(req)
+}
+
+// checkProxiedTarget enforces upstream_deny_cidrs against the final target host
+// before forwarding through an upstream HTTP/SOCKS proxy, where dialer.Control
+// only observes the proxy's address rather than the destination's.
+func (p *Proxy) checkProxiedTarget(ctx context.Context, hostname string) error {
+	if hostname == "" {
+		return fmt.Errorf("upstream_deny_cidrs: empty target host")
+	}
+	ipStr, _, _ := strings.Cut(hostname, "%")
+	if addr, err := netip.ParseAddr(ipStr); err == nil {
+		return p.guard.CheckAddr(addr)
+	}
+	if !p.guard.Enabled() {
+		return nil
+	}
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", hostname)
+	if err != nil {
+		return fmt.Errorf("upstream_deny_cidrs: resolving target %q: %w", hostname, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("upstream_deny_cidrs: no IP addresses resolved for %q", hostname)
+	}
+	for _, ip := range ips {
+		if err := p.guard.CheckAddr(ip); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // markIfClientCancel records a client-initiated cancellation on result and

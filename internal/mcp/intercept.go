@@ -16,6 +16,10 @@ import (
 const (
 	mediaTypeJSON = "application/json"
 	mediaTypeSSE  = "text/event-stream"
+
+	// maxMCPResponseBytes caps the size of a buffered application/json MCP
+	// response body so a malicious or runaway upstream cannot exhaust memory.
+	maxMCPResponseBytes = 16 << 20 // 16 MiB
 )
 
 // mediaTypeIs reports whether ct names the given media type, ignoring case
@@ -66,10 +70,30 @@ func (p *Policy) EvaluateRequest(server *Server, req *http.Request, trace *Trace
 	}
 	bb.Reset()
 
+	return p.EvaluateRequestWithBody(server, req, body, bb.Truncated(), trace)
+}
+
+// EvaluateRequestWithBody applies the policy to an MCP request using a
+// caller-supplied body snapshot instead of reading req.Body. The proxy uses
+// this to inspect the pre-transform body so secrets injected into req.Body by
+// earlier transforms are never echoed in denial responses or logged in audit
+// traces.
+func (p *Policy) EvaluateRequestWithBody(server *Server, req *http.Request, body []byte, truncated bool, trace *Trace) (*http.Response, error) {
+	if p == nil || server == nil {
+		return nil, nil
+	}
+	if req.Method != http.MethodPost {
+		return nil, nil
+	}
+
+	if bb, ok := req.Body.(*transform.BufferedBody); ok && bb.Truncated() {
+		truncated = true
+	}
+
 	// If the buffered body hit the cap (retaining unread bytes beyond
 	// maxBytes) or the declared Content-Length exceeds what was read, we
 	// cannot reliably inspect the full JSON-RPC payload.
-	if bb.Truncated() || (req.ContentLength > 0 && int64(len(body)) < req.ContentLength) {
+	if truncated || (req.ContentLength > 0 && int64(len(body)) < req.ContentLength) {
 		trace.Append(Message{
 			Direction: DirectionRequest,
 			Decision:  DecisionDeny,
@@ -195,13 +219,23 @@ func (p *Policy) WrapResponseBody(server *Server, contentType string, body io.Re
 		return body, nil
 	}
 
-	raw, err := io.ReadAll(body)
+	raw, err := io.ReadAll(io.LimitReader(body, maxMCPResponseBytes+1))
+	truncated := false
+	if bb, ok := body.(*transform.BufferedBody); ok {
+		truncated = bb.Truncated()
+	}
 	closeErr := body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("mcp: reading response body: %w", err)
 	}
 	if closeErr != nil {
 		return nil, fmt.Errorf("mcp: closing upstream response body: %w", closeErr)
+	}
+	if int64(len(raw)) > maxMCPResponseBytes {
+		return nil, fmt.Errorf("mcp: response body exceeds limit of %d bytes", maxMCPResponseBytes)
+	}
+	if truncated {
+		return nil, fmt.Errorf("mcp: response body truncated at buffer limit")
 	}
 
 	filtered, _, err := filterJSONResponseBody(raw, allowed, trace)

@@ -305,6 +305,10 @@ func httpRequestToProto(req *http.Request, sendBody bool) (*transformv1.HttpRequ
 	return pb, nil
 }
 
+// maxGRPCResponseBodyBytes caps response body reads when send_response_body is
+// enabled so an uncapped upstream response cannot exhaust memory.
+const maxGRPCResponseBodyBytes = 16 << 20 // 16 MiB
+
 func httpResponseToProto(resp *http.Response, sendBody bool) (*transformv1.HttpResponse, error) {
 	pb := &transformv1.HttpResponse{
 		StatusCode: int32(resp.StatusCode),
@@ -312,7 +316,7 @@ func httpResponseToProto(resp *http.Response, sendBody bool) (*transformv1.HttpR
 	}
 
 	if sendBody && resp.Body != nil {
-		body, err := readBody(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxGRPCResponseBodyBytes))
 		if err != nil {
 			return nil, err
 		}
