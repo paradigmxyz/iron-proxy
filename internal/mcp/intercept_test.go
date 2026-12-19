@@ -160,6 +160,20 @@ func TestEvaluateRequestMalformedDenies(t *testing.T) {
 	require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
 }
 
+func TestEvaluateRequestDeniesCaseVariantKeys(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	req := newJSONRequest(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","METHOD":"tools/list","params":{"name":"delete_repo"}}`)
+	tr := &Trace{Server: s.Name}
+	resp, err := p.EvaluateRequest(s, req, tr)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Len(t, tr.Messages, 1)
+	require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+	require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
+}
+
 func TestEvaluateRequestBatchAllAllowed(t *testing.T) {
 	p := newTestPolicy(t)
 	s := p.MatchServer(newJSONRequest(t, "{}"))
@@ -329,4 +343,141 @@ func TestWrapResponseBodyOtherContentTypePassesThrough(t *testing.T) {
 	out, err := io.ReadAll(wrapped)
 	require.NoError(t, err)
 	require.Equal(t, "plain text", string(out))
+}
+
+func TestEvaluateRequestRejectsNonCanonicalKnownKeys(t *testing.T) {
+	p := newTestPolicy(t)
+
+	cases := []struct {
+		name      string
+		body      string
+		wantAllow bool
+	}{
+		{
+			name:      "uppercase ARGUMENTS in params",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_issue","ARGUMENTS":{"owner":"ironsh"}}}`,
+			wantAllow: false,
+		},
+		{
+			name:      "mixed-case Arguments in params",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_issue","Arguments":{"owner":"ironsh"}}}`,
+			wantAllow: false,
+		},
+		{
+			name:      "uppercase NAME in params",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"NAME":"search_repositories","arguments":{}}}`,
+			wantAllow: false,
+		},
+		{
+			name:      "uppercase METHOD at top level",
+			body:      `{"jsonrpc":"2.0","id":1,"METHOD":"tools/call","params":{"name":"search_repositories","arguments":{}}}`,
+			wantAllow: false,
+		},
+		{
+			name:      "uppercase PARAMS in batch",
+			body:      `[{"jsonrpc":"2.0","id":1,"method":"tools/call","PARAMS":{"name":"search_repositories","arguments":{}}}]`,
+			wantAllow: false,
+		},
+		{
+			name:      "capitalized user keys inside arguments are allowed",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_repositories","arguments":{"Name":"foo","ID":123,"Method":"GET"}}}`,
+			wantAllow: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newJSONRequest(t, tc.body)
+			s := p.MatchServer(req)
+			require.NotNil(t, s)
+
+			tr := &Trace{Server: s.Name}
+			resp, err := p.EvaluateRequest(s, req, tr)
+			require.NoError(t, err)
+			if tc.wantAllow {
+				require.Nil(t, resp)
+			} else {
+				require.NotNil(t, resp)
+				require.Len(t, tr.Messages, 1)
+				require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
+				require.Equal(t, ReasonMalformedJSONRPC, tr.Messages[0].Reason)
+			}
+		})
+	}
+}
+
+func TestWrapResponseBodySSEBatchAndFraming(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	cases := []struct {
+		name         string
+		contentType  string
+		body         string
+		wantContains []string
+		wantAbsent   []string
+		wantAuditLen int
+	}{
+		{
+			name:        "SSE batch tools/list response filtered",
+			contentType: "text/event-stream",
+			body:        "event: message\ndata: [{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}]\n\n",
+			wantContains: []string{"search_repositories"},
+			wantAbsent:   []string{"hidden"},
+			wantAuditLen: 1,
+		},
+		{
+			name:        "SSE bare CR line terminators filtered",
+			contentType: "text/event-stream",
+			body:        "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\r\r",
+			wantContains: []string{"search_repositories"},
+			wantAbsent:   []string{"hidden"},
+			wantAuditLen: 2,
+		},
+		{
+			name:        "SSE leading UTF-8 BOM filtered",
+			contentType: "text/event-stream",
+			body:        "\xef\xbb\xbfdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\n\n",
+			wantContains: []string{"search_repositories"},
+			wantAbsent:   []string{"hidden"},
+			wantAuditLen: 1,
+		},
+		{
+			name:        "JSON leading UTF-8 BOM filtered",
+			contentType: "application/json",
+			body:        "\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}",
+			wantContains: []string{"search_repositories"},
+			wantAbsent:   []string{"hidden"},
+			wantAuditLen: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &Trace{Server: s.Name}
+			tr.recordToolsListID(json.RawMessage(`1`))
+
+			wrapped, err := p.WrapResponseBody(s, tc.contentType, io.NopCloser(strings.NewReader(tc.body)), tr)
+			require.NoError(t, err)
+			out, err := io.ReadAll(wrapped)
+			require.NoError(t, err)
+
+			for _, want := range tc.wantContains {
+				require.Contains(t, string(out), want)
+			}
+			for _, absent := range tc.wantAbsent {
+				require.NotContains(t, string(out), absent)
+			}
+			require.Len(t, tr.MessagesSnapshot(), tc.wantAuditLen)
+		})
+	}
+}
+
+func TestCanonicalIDKeyPreservesLargeIntegerPrecision(t *testing.T) {
+	tr := &Trace{Server: "github"}
+	tr.recordToolsListID(json.RawMessage(`9007199254740992`))
+
+	require.True(t, tr.isToolsListResponse(json.RawMessage(`9007199254740992`)))
+	require.False(t, tr.isToolsListResponse(json.RawMessage(`9007199254740993`)),
+		"2^53 and 2^53+1 must not collide in tools/list correlation")
 }

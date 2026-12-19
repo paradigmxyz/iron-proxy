@@ -65,14 +65,18 @@ const (
 	// string literal; analyzing plpgsql requires a separate parser), so we
 	// reject DO blocks rather than risk missing an embedded role change.
 	OpDoBlock
-	// OpParseError indicates pg_query rejected the input. We forward to
-	// upstream so Postgres produces the canonical syntax error; the proxy
-	// doesn't try to second-guess.
+	// OpParseError indicates pg_query rejected the input. The policy rejects
+	// it: the upstream may accept syntax the bundled grammar does not, and
+	// forwarding would skip inspection entirely.
 	OpParseError
 	// OpSetConfig is any call to set_config, regardless of schema qualification
 	// or whether its target setting is a string literal. Dynamic targets cannot
 	// be proven safe at Parse time, so the policy rejects the function wholesale.
 	OpSetConfig
+	// OpOpaqueSQLFunction is a call to a function that may execute SQL outside
+	// the inspected statement. That SQL is opaque to the AST walker and may
+	// change the role or a pinned setting.
+	OpOpaqueSQLFunction
 	// OpUninspectableRoutine is a CREATE FUNCTION / CREATE PROCEDURE statement
 	// whose body cannot be inspected. Dynamic PL/pgSQL and unsupported languages
 	// can hide role or GUC changes, so the policy rejects their definitions.
@@ -219,6 +223,10 @@ func classifyRoutineDefinition(root *pg_query.Node, stmt *pg_query.CreateFunctio
 		return m
 	}
 	if strings.EqualFold(language, "plpgsql") {
+		if _, hasBody := routineStringOption(stmt.GetOptions(), "as"); !hasBody {
+			m.kind = OpUninspectableRoutine
+			return m
+		}
 		return mergeMutations(m, classifyPLpgSQL(statementSQL))
 	}
 	if !strings.EqualFold(language, "sql") {
@@ -246,7 +254,12 @@ func classifyRoutineDefinition(root *pg_query.Node, stmt *pg_query.CreateFunctio
 // classifyPLpgSQL parses a PL/pgSQL definition, recursively classifies every
 // static SQL statement and expression, and rejects dynamic execution. Dynamic
 // SQL cannot be resolved at Parse time, even when its current text is a literal.
-func classifyPLpgSQL(statementSQL string) mutations {
+func classifyPLpgSQL(statementSQL string) (m mutations) {
+	defer func() {
+		if recover() != nil {
+			m = mutations{kind: OpUninspectableRoutine}
+		}
+	}()
 	parsed, err := pgparse.ParsePlPgSqlToJSON(statementSQL)
 	if err != nil {
 		return mutations{kind: OpUninspectableRoutine}
@@ -255,7 +268,7 @@ func classifyPLpgSQL(statementSQL string) mutations {
 	if err := json.Unmarshal([]byte(parsed), &tree); err != nil {
 		return mutations{kind: OpUninspectableRoutine}
 	}
-	m := mutations{kind: OpOther}
+	m = mutations{kind: OpOther}
 	if !scanPLpgSQL(tree, &m) {
 		m.kind = OpUninspectableRoutine
 	}
@@ -312,11 +325,14 @@ func classifyPLpgSQLExpression(expr map[string]any) (Op, bool) {
 	case parseMode == 2:
 		query = "SELECT " + query
 	case parseMode >= 3:
-		_, rhs, ok := strings.Cut(query, ":=")
-		if !ok || strings.TrimSpace(rhs) == "" {
+		// Assignment: "target := expr" or "target = expr". The target may
+		// carry subscripts that PostgreSQL evaluates as SQL, so both sides
+		// must be classified.
+		target, rhs, ok := splitPLpgSQLAssignment(query)
+		if !ok || !isAssignmentTarget(target) {
 			return Op{}, false
 		}
-		query = "SELECT " + rhs
+		query = "SELECT " + target + ", " + rhs
 	default:
 		// Type-name parse modes cannot execute SQL or mutate a setting.
 		return Op{Kind: OpOther}, true
@@ -327,6 +343,64 @@ func classifyPLpgSQLExpression(expr map[string]any) (Op, bool) {
 		return Op{}, false
 	}
 	return op, true
+}
+
+// splitPLpgSQLAssignment splits a PL/pgSQL assignment at its first top-level
+// ":=" or "=" token. Tokens inside parentheses or brackets (e.g. a
+// comparison inside a subscript) are skipped.
+func splitPLpgSQLAssignment(query string) (target, rhs string, ok bool) {
+	scanned, err := pgparse.Scan(query)
+	if err != nil {
+		return "", "", false
+	}
+	depth := 0
+	for _, tok := range scanned.GetTokens() {
+		switch tok.GetToken() {
+		case pg_query.Token_ASCII_40, pg_query.Token_ASCII_91:
+			depth++
+		case pg_query.Token_ASCII_41, pg_query.Token_ASCII_93:
+			depth--
+		case pg_query.Token_COLON_EQUALS, pg_query.Token_ASCII_61:
+			if depth != 0 {
+				continue
+			}
+			start, end := int(tok.GetStart()), int(tok.GetEnd())
+			if start < 0 || end > len(query) || start > end {
+				return "", "", false
+			}
+			target, rhs = query[:start], query[end:]
+			if strings.TrimSpace(target) == "" || strings.TrimSpace(rhs) == "" {
+				return "", "", false
+			}
+			return target, rhs, true
+		}
+	}
+	return "", "", false
+}
+
+// isAssignmentTarget reports whether target parses as a single variable
+// reference, optionally with field selection or subscripts. Anything else is
+// not a shape PostgreSQL would accept as an assignment target, so treating it
+// as one could diverge from the server's interpretation.
+func isAssignmentTarget(target string) bool {
+	result, err := pgparse.Parse("SELECT " + target)
+	if err != nil || len(result.GetStmts()) != 1 {
+		return false
+	}
+	sel := result.GetStmts()[0].GetStmt().GetSelectStmt()
+	if sel == nil || len(sel.GetTargetList()) != 1 || sel.GetFromClause() != nil ||
+		sel.GetWhereClause() != nil || sel.GetWithClause() != nil {
+		return false
+	}
+	res := sel.GetTargetList()[0].GetResTarget()
+	if res == nil || res.GetName() != "" {
+		return false
+	}
+	val := res.GetVal()
+	if ind := val.GetAIndirection(); ind != nil {
+		val = ind.GetArg()
+	}
+	return val.GetColumnRef() != nil
 }
 
 // routineStringOption returns a single string value from a CREATE FUNCTION /
@@ -451,6 +525,8 @@ func scanMutations(node *pg_query.Node) mutations {
 				if m.kind == 0 {
 					m.kind = OpSetConfig
 				}
+			} else if isOpaqueSQLFunction(n) && m.kind == 0 {
+				m.kind = OpOpaqueSQLFunction
 			}
 		}
 		return true
@@ -514,20 +590,7 @@ func roleKindFor(name string, kind pg_query.VariableSetKind) OpKind {
 // literal, name is its lowercased value; dynamic targets return an empty name
 // with ok=true so the policy can still reject the call.
 func setConfigTarget(fc *pg_query.FuncCall) (name string, ok bool) {
-	names := fc.GetFuncname()
-	if len(names) == 0 {
-		return "", false
-	}
-	// Funcname is a list of String nodes: ["set_config"] for unqualified
-	// or ["pg_catalog", "set_config"] for schema-qualified. We accept any
-	// schema qualifier and trust that user-defined set_config functions
-	// are also suspicious — better a rare false positive than a bypass.
-	last := names[len(names)-1]
-	lastStr, isString := last.Node.(*pg_query.Node_String_)
-	if !isString {
-		return "", false
-	}
-	if !strings.EqualFold(lastStr.String_.GetSval(), "set_config") {
+	if !strings.EqualFold(functionName(fc), "set_config") {
 		return "", false
 	}
 	args := fc.GetArgs()
@@ -539,6 +602,49 @@ func setConfigTarget(fc *pg_query.FuncCall) (name string, ok bool) {
 		return "", true
 	}
 	return strings.ToLower(param), true
+}
+
+func isOpaqueSQLFunction(fc *pg_query.FuncCall) bool {
+	name := strings.ToLower(functionName(fc))
+	// pg_cron functions can be reached without a schema qualifier through
+	// search_path, so the ambiguous names must also be denied.
+	switch name {
+	case "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
+		"cursor_to_xml", "cursor_to_xmlschema",
+		"table_to_xml", "table_to_xmlschema", "table_to_xml_and_xmlschema",
+		"schema_to_xml", "schema_to_xmlschema", "schema_to_xml_and_xmlschema",
+		"database_to_xml", "database_to_xmlschema", "database_to_xml_and_xmlschema",
+		"ts_stat", "ts_rewrite", "connectby",
+		"schedule", "schedule_in_database", "alter_job", "run_job":
+		return true
+	}
+	if strings.HasPrefix(name, "dblink") || strings.HasPrefix(name, "pg_background_") {
+		return true
+	}
+	if !strings.HasPrefix(name, "crosstab") {
+		return false
+	}
+	for _, digit := range strings.TrimPrefix(name, "crosstab") {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func functionName(fc *pg_query.FuncCall) string {
+	names := fc.GetFuncname()
+	if len(names) == 0 {
+		return ""
+	}
+	// Funcname is a list of String nodes. The final node names the function,
+	// whether or not the call is schema-qualified.
+	last := names[len(names)-1]
+	lastStr, isString := last.Node.(*pg_query.Node_String_)
+	if !isString {
+		return ""
+	}
+	return lastStr.String_.GetSval()
 }
 
 // stringConst returns the string value of node if it's an A_Const with a

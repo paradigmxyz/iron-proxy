@@ -433,6 +433,34 @@ func TestGCPIDToken_StubsMetadataIdentityEndpoint(t *testing.T) {
 	require.Equal(t, "https://service.run.app", claims["aud"])
 }
 
+func TestGCPIDToken_StubsCaseVariantHosts(t *testing.T) {
+	g := newStubOnlyTransform(t)
+
+	t.Run("metadata identity uppercase host", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "http://METADATA.GOOGLE.INTERNAL/computeMetadata/v1/instance/service-accounts/default/identity?audience=https%3A%2F%2Fservice.run.app", nil)
+		require.NoError(t, err)
+		res, err := g.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionStub, res.Action)
+	})
+
+	t.Run("oauth2 token uppercase host", func(t *testing.T) {
+		form := url.Values{}
+		form.Set("grant_type", gcpjwt.JWTBearerGrantType)
+		form.Set("assertion", unsignedAssertion(t, map[string]any{
+			"iss":             "stub@p.iam.gserviceaccount.com",
+			"aud":             "https://oauth2.googleapis.com/token",
+			"target_audience": "https://service.run.app",
+		}))
+		req, err := http.NewRequest(http.MethodPost, "https://OAUTH2.GOOGLEAPIS.COM/token", strings.NewReader(form.Encode()))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res, err := g.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionStub, res.Action)
+	})
+}
+
 func TestGCPIDToken_DoesNotStubMetadataIdentityWithoutAudience(t *testing.T) {
 	req, err := http.NewRequest(http.MethodGet, "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity", nil)
 	require.NoError(t, err)
