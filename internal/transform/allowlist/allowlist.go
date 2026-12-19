@@ -91,21 +91,15 @@ func (a *Allowlist) TransformRequest(_ context.Context, tctx *transform.Transfor
 
 // matches reports whether req is allowed by any rule. The tunnel preflight is
 // a synthetic CONNECT with no path, so method and path restrictions can never
-// match it. It is checked against the host only. Method and path rules are
-// enforced on the requests inside the tunnel, which run through the pipeline
-// again (MITM and plain HTTP), or the tunnel cannot carry them (sni-only,
-// where only host-only rules match the passthrough check).
+// match it. It is checked against host/CIDR and port only. Method and path
+// rules are enforced on the requests inside the tunnel, which run through the
+// pipeline again (MITM and plain HTTP), or the tunnel cannot carry them
+// (sni-only, where only host-only rules match the passthrough check).
 func (a *Allowlist) matches(tctx *transform.TransformContext, req *http.Request) bool {
-	if !tctx.TunnelPreflight {
-		return hostmatch.MatchAnyRule(a.rules, req)
+	if tctx.TunnelPreflight {
+		return hostmatch.MatchAnyRuleHostAndPort(a.rules, req)
 	}
-	host := hostmatch.StripPort(req.Host)
-	for _, r := range a.rules {
-		if r.Matcher.Matches(host) {
-			return true
-		}
-	}
-	return false
+	return hostmatch.MatchAnyRule(a.rules, req)
 }
 
 func (a *Allowlist) TransformResponse(_ context.Context, _ *transform.TransformContext, _ *http.Request, _ *http.Response) (*transform.TransformResult, error) {

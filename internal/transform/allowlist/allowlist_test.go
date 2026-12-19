@@ -444,10 +444,11 @@ func preflightResult(t *testing.T, a *Allowlist, target string) *transform.Trans
 	return res
 }
 
-func TestAllowlist_TunnelPreflightMatchesHostOnly(t *testing.T) {
+func TestAllowlist_TunnelPreflightMatchesHostAndPort(t *testing.T) {
 	a, err := newFromConfig(allowlistConfig{
 		Rules: []hostmatch.RuleConfig{
 			{Host: "api.openai.com", Methods: []string{"POST"}, Paths: []string{"/v1/*"}},
+			{Host: "ports.example.com", Methods: []string{"GET"}, Ports: []int{443}},
 			{CIDR: "10.0.0.0/8", Methods: []string{"GET"}},
 		},
 	})
@@ -459,6 +460,9 @@ func TestAllowlist_TunnelPreflightMatchesHostOnly(t *testing.T) {
 		want   transform.TransformAction
 	}{
 		{"host rule with methods and paths", "api.openai.com:443", transform.ActionContinue},
+		{"host rule with matching port", "ports.example.com:443", transform.ActionContinue},
+		{"host rule with mismatched port", "ports.example.com:8443", transform.ActionReject},
+		{"host rule with invalid port", "ports.example.com:abc", transform.ActionReject},
 		{"cidr rule with methods", "10.1.2.3:443", transform.ActionContinue},
 		{"unlisted host", "evil.com:443", transform.ActionReject},
 		{"unlisted ip", "192.168.1.1:443", transform.ActionReject},
