@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"unicode"
+	"unicode/utf8"
 )
 
 // MCP JSON-RPC method names that the policy handles structurally.
@@ -43,6 +46,9 @@ func decodeJSONRPC(body []byte) ([]rpcMessage, bool, error) {
 	if len(trimmed) == 0 {
 		return nil, false, errMalformedJSONRPC
 	}
+	if err := checkObjectKeys(trimmed); err != nil {
+		return nil, trimmed[0] == '[', fmt.Errorf("%w: %v", errMalformedJSONRPC, err)
+	}
 	if trimmed[0] == '[' {
 		var batch []rpcMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
@@ -58,6 +64,146 @@ func decodeJSONRPC(body []byte) ([]rpcMessage, bool, error) {
 		return nil, false, fmt.Errorf("%w: %v", errMalformedJSONRPC, err)
 	}
 	return []rpcMessage{single}, false, nil
+}
+
+// knownMessageKeys and knownParamsKeys map folded key names to their canonical
+// JSON-RPC / MCP spellings. encoding/json matches struct fields
+// case-insensitively, whereas most JSON-RPC servers match case-sensitively;
+// rejecting non-canonical spellings prevents the proxy and upstream from
+// reading different fields (e.g. "ARGUMENTS" satisfying policy while the
+// upstream sees missing "arguments").
+var (
+	knownMessageKeys = map[string]string{
+		"JSONRPC": "jsonrpc",
+		"ID":      "id",
+		"METHOD":  "method",
+		"PARAMS":  "params",
+		"RESULT":  "result",
+		"ERROR":   "error",
+	}
+	knownParamsKeys = map[string]string{
+		"NAME":      "name",
+		"ARGUMENTS": "arguments",
+	}
+)
+
+// checkObjectKeys rejects JSON containing an object, at any depth, with two
+// keys that encoding/json would map to the same struct field, or a single
+// non-canonical spelling of a known JSON-RPC / tools/call field name.
+func checkObjectKeys(data []byte) error {
+	type frameKind int
+	const (
+		frameOther frameKind = iota
+		frameBatch
+		frameMessage
+		frameParams
+	)
+	type frame struct {
+		kind      frameKind
+		keys      map[string]struct{} // nil for arrays
+		expectKey bool
+		lastKey   string
+	}
+	var stack []*frame
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].expectKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].expectKey {
+			top := stack[n-1]
+			if tok == json.Delim('}') {
+				stack = stack[:n-1]
+				valueDone()
+				continue
+			}
+			key, ok := tok.(string)
+			if !ok {
+				return fmt.Errorf("unexpected token %v", tok)
+			}
+			folded := foldKey(key)
+			if _, dup := top.keys[folded]; dup {
+				return fmt.Errorf("duplicate object key %q", key)
+			}
+			switch top.kind {
+			case frameMessage:
+				if want, known := knownMessageKeys[folded]; known && key != want {
+					return fmt.Errorf("non-canonical object key %q", key)
+				}
+			case frameParams:
+				if want, known := knownParamsKeys[folded]; known && key != want {
+					return fmt.Errorf("non-canonical object key %q", key)
+				}
+			}
+			top.keys[folded] = struct{}{}
+			top.lastKey = key
+			top.expectKey = false
+			continue
+		}
+		switch tok {
+		case json.Delim('{'):
+			kind := frameOther
+			if len(stack) == 0 {
+				kind = frameMessage
+			} else {
+				parent := stack[len(stack)-1]
+				if parent.kind == frameBatch {
+					kind = frameMessage
+				} else if parent.kind == frameMessage && parent.lastKey == "params" {
+					kind = frameParams
+				}
+			}
+			stack = append(stack, &frame{kind: kind, keys: map[string]struct{}{}, expectKey: true})
+		case json.Delim('['):
+			kind := frameOther
+			if len(stack) == 0 {
+				kind = frameBatch
+			}
+			stack = append(stack, &frame{kind: kind})
+		case json.Delim(']'):
+			stack = stack[:len(stack)-1]
+			valueDone()
+		default:
+			valueDone()
+		}
+	}
+}
+
+// foldKey mirrors encoding/json's key folding so two keys fold equal exactly
+// when encoding/json would match them to the same field.
+func foldKey(s string) string {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if 'a' <= c && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			out = append(out, c)
+			i++
+			continue
+		}
+		r, n := utf8.DecodeRuneInString(s[i:])
+		for {
+			r2 := unicode.SimpleFold(r)
+			if r2 <= r {
+				r = r2
+				break
+			}
+			r = r2
+		}
+		out = utf8.AppendRune(out, r)
+		i += n
+	}
+	return string(out)
 }
 
 // errorResponseBody builds a JSON-RPC error response body for a single
@@ -121,7 +267,9 @@ func extractToolCallName(params json.RawMessage) (string, any, json.RawMessage, 
 		return p.Name, nil, nil, true
 	}
 	var args any
-	if err := json.Unmarshal(p.Arguments, &args); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(p.Arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
 		return p.Name, nil, p.Arguments, true
 	}
 	return p.Name, args, p.Arguments, true

@@ -5,11 +5,14 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/ironsh/iron-proxy/internal/tenancy"
+	"github.com/ironsh/iron-proxy/internal/tenant"
 	"io"
 	"log/slog"
 	"net"
@@ -17,17 +20,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ironsh/iron-proxy/internal/certcache"
 	"github.com/ironsh/iron-proxy/internal/config"
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
+	"github.com/ironsh/iron-proxy/internal/hostmatch"
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/responseretry"
 	"github.com/ironsh/iron-proxy/internal/transform"
-	"golang.org/x/net/http2"
 )
 
 // Proxy is the HTTP/HTTPS proxy server. When Mode is TLSModeMITM, the HTTPS
@@ -52,6 +55,9 @@ type Proxy struct {
 	mcpGateway           *mcpgateway.Holder
 	responseRetryHandler *responseretry.Handler
 	logger               *slog.Logger
+	// tenancy is set in tenancy mode: every request must belong to a tenant
+	// bound by its tunnel's tenant token.
+	tenancy *tenancy.Cache
 
 	// shutdownCtx is canceled by Shutdown to unblock in-flight TCP-passthrough
 	// connections that would otherwise sit on blocking Reads.
@@ -62,10 +68,50 @@ type Proxy struct {
 	// 443 in production so a client-supplied CONNECT port cannot pivot an
 	// allowlisted hostname onto a different port. Overridable in tests.
 	sniUpstreamPort string
-	ready           func() bool
+	// tunnelHandshakeTimeout bounds protocol peeking, SOCKS5 negotiation, and
+	// MITM TLS handshakes on tunnel connections. Zero uses
+	// defaultTunnelHandshakeTimeout. Overridable in tests.
+	tunnelHandshakeTimeout atomic.Int64
+	// replayBufferBudget bounds aggregate in-flight memory held by speculative
+	// HTTP/2 replay buffers across concurrent requests.
+	replayBufferBudget replayBufferBudget
+	ready              func() bool
 }
 
-const notReadyMessage = "proxy is not ready: awaiting control-plane config"
+const (
+	notReadyMessage                = "proxy is not ready: awaiting control-plane config"
+	defaultReplayBufferBudgetBytes = 32 << 20 // 32 MiB
+)
+
+type replayBufferBudget struct {
+	limit int64
+	inUse atomic.Int64
+}
+
+func (b *replayBufferBudget) reserve(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if b.limit <= 0 || n > b.limit {
+		return false
+	}
+	for {
+		cur := b.inUse.Load()
+		if cur > b.limit-n {
+			return false
+		}
+		if b.inUse.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (b *replayBufferBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.inUse.Add(-n)
+}
 
 // Options configures Proxy construction.
 type Options struct {
@@ -91,6 +137,10 @@ type Options struct {
 	// an upstream SOCKS5/HTTP CONNECT proxy (see http.Transport.Proxy). nil
 	// means connect directly. Use config.UpstreamProxy.ProxyFunc to build one.
 	UpstreamProxy func(*http.Request) (*url.URL, error)
+	// Tenancy, when non-nil, enables tenancy mode: each CONNECT must carry a
+	// tenant token, and the tunnel's requests run through that tenant's
+	// pipeline instead of Pipeline. Requests without a tenant are refused.
+	Tenancy *tenancy.Cache
 	// Ready, when non-nil, gates request handling: while it returns false
 	// every proxied request is rejected with 503. Managed proxies use it to
 	// fail closed until the first control-plane config has been applied, so
@@ -125,8 +175,10 @@ func New(opts Options) *Proxy {
 		mcpGateway:           opts.MCPGateway,
 		responseRetryHandler: opts.ResponseRetryHandler,
 		logger:               opts.Logger,
+		tenancy:              opts.Tenancy,
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
+		replayBufferBudget:   replayBufferBudget{limit: defaultReplayBufferBudgetBytes},
 	}
 
 	p.httpServer = &http.Server{
@@ -135,15 +187,16 @@ func New(opts Options) *Proxy {
 	}
 
 	p.httpsServer = &http.Server{
-		Addr:    opts.HTTPSAddr,
-		Handler: http.HandlerFunc(p.handleDirectHTTP),
+		Addr:      opts.HTTPSAddr,
+		Handler:   http.HandlerFunc(p.handleDirectHTTP),
+		Protocols: new(http.Protocols),
 		TLSConfig: &tls.Config{
 			GetCertificate: p.getCertificate,
+			NextProtos:     []string{"h2", "http/1.1"},
 		},
 	}
-	// Enable HTTP/2 on the HTTPS listener (adds h2 to the TLS ALPN and serves
-	// negotiated conns through the existing handler); zero config never errors.
-	_ = http2.ConfigureServer(p.httpsServer, &http2.Server{})
+	p.httpsServer.Protocols.SetHTTP1(true)
+	p.httpsServer.Protocols.SetHTTP2(true)
 
 	return p
 }
@@ -259,17 +312,49 @@ func (p *Proxy) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 	return p.certCache.GetOrCreate(hello.ServerName)
 }
 
-// beginPipelineRun snapshots the current pipeline and returns a finish
-// function that computes Duration and emits the audit record. The caller is
-// responsible for populating result.Action, StatusCode, traces, and Err
-// before finish runs — typically via defer. StartedAt is set here.
-func (p *Proxy) beginPipelineRun(result *transform.PipelineResult) (*transform.Pipeline, func()) {
+// beginPipelineRun snapshots the pipeline to run (the tenant's in tenancy
+// mode, else the current one) and returns a finish function that computes
+// Duration and emits the audit record. The caller is responsible for
+// populating result.Action, StatusCode, traces, and Err before finish runs —
+// typically via defer. StartedAt is set here.
+func (p *Proxy) beginPipelineRun(result *transform.PipelineResult, tnt *transform.Tenant) (*transform.Pipeline, func()) {
 	pl := p.pipeline.Load()
+	if tnt != nil {
+		pl = tnt.Pipeline
+		result.Tenant = tnt.Token
+	}
 	result.StartedAt = time.Now()
 	return pl, func() {
 		result.Duration = time.Since(result.StartedAt)
+		result.Err = sanitizeURLError(result.Err)
 		pl.EmitAudit(result)
 	}
+}
+
+// sanitizeURLError strips the URL from *url.Error so post-swap secrets in the
+// request query or path never reach audit logs or OTLP records.
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return fmt.Errorf("%s: %w", uerr.Op, uerr.Err)
+	}
+	return err
+}
+
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 func (p *Proxy) isReady() bool {
@@ -315,48 +400,85 @@ func transformErrorResponse() *http.Response {
 	}
 }
 
+// validateRequest rejects request shapes that policy and the upstream could
+// interpret differently. It returns a machine-readable reason for the audit
+// trace and a client-facing message, or ("", "") when r is acceptable.
+func (p *Proxy) validateRequest(r *http.Request, tunnelInfo *transform.TunnelInfo) (reason, msg string) {
+	if r.Host == "" {
+		return "missing_host", "missing Host header"
+	}
+	// Only origin-form and absolute-form targets are supported. An opaque
+	// target (e.g. "http:http://other/") leaves URL.Host empty, so policy
+	// would run against the Host header while the serialized request line
+	// names a different authority.
+	if r.URL.Opaque != "" {
+		return "unsupported_request_target", "unsupported request target"
+	}
+	if _, port, err := net.SplitHostPort(r.Host); err == nil {
+		if !isValidPort(port) {
+			return "invalid_port", "invalid port in Host header"
+		}
+	}
+	hostOnly := hostmatch.StripPort(r.Host)
+	if !hostmatch.IsCanonicalHost(hostOnly) {
+		return "non_canonical_host", "host must be ASCII and must not contain a zone identifier"
+	}
+	// Reject paths with "." or ".." segments. Policy rules (allowlist,
+	// secrets, etc.) match against the raw request path, but an upstream
+	// may canonicalize "/public/../admin" to "/admin" and serve a resource
+	// the rule was meant to protect. Rejecting up front avoids the gap.
+	if containsDotSegments(r.URL.Path) {
+		return "dot_segments", "path contains dot segments"
+	}
+	if r.TLS != nil && r.TLS.ServerName != hostOnly {
+		p.logger.Warn("SNI/Host mismatch",
+			slog.String("sni", r.TLS.ServerName),
+			slog.String("host", r.Host),
+		)
+		return "sni_host_mismatch", "SNI and Host header mismatch"
+	}
+	if tunnelInfo != nil && tunnelInfo.Target != "" {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if !sameAuthority(r.Host, tunnelInfo.Target, scheme) {
+			p.logger.Warn("Host does not match CONNECT target",
+				slog.String("connect_target", tunnelInfo.Target),
+				slog.String("host", r.Host),
+			)
+			return "connect_authority_mismatch", "Host does not match CONNECT target"
+		}
+	}
+	return "", ""
+}
+
+func markInvalidRequest(result *transform.PipelineResult, reason string) {
+	result.Action = transform.ActionReject
+	result.StatusCode = http.StatusBadRequest
+	result.RequestTransforms = append(result.RequestTransforms, transform.TransformTrace{
+		Name:   "request_validation",
+		Action: transform.ActionReject,
+		Annotations: map[string]any{
+			"reason": reason,
+		},
+	})
+}
+
 func (p *Proxy) handleDirectHTTP(w http.ResponseWriter, r *http.Request) {
-	p.handleHTTP(w, r, nil)
+	p.handleHTTP(w, r, nil, nil)
 }
 
 // handleHTTP is the core HTTP request handler. tunnelInfo is non-nil only
-// when r originated inside a CONNECT/SOCKS5 tunnel.
-func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *transform.TunnelInfo) {
+// when r originated inside a CONNECT/SOCKS5 tunnel. tnt is the tenant the
+// request belongs to in tenancy mode.
+func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *transform.TunnelInfo, tnt *transform.Tenant) {
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	}
 
 	host := r.Host
-	if host == "" {
-		http.Error(w, "missing Host header", http.StatusBadRequest)
-		return
-	}
-
-	// Reject paths with "." or ".." segments. Policy rules (allowlist,
-	// secrets, etc.) match against the raw request path, but an upstream
-	// may canonicalize "/public/../admin" to "/admin" and serve a resource
-	// the rule was meant to protect. Rejecting up front avoids the gap.
-	if containsDotSegments(r.URL.Path) {
-		http.Error(w, "path contains dot segments", http.StatusBadRequest)
-		return
-	}
-
-	// Validate SNI matches Host header on TLS connections
-	if r.TLS != nil {
-		hostOnly := r.Host
-		if h, _, err := net.SplitHostPort(hostOnly); err == nil {
-			hostOnly = h
-		}
-		if r.TLS.ServerName != hostOnly {
-			p.logger.Warn("SNI/Host mismatch",
-				slog.String("sni", r.TLS.ServerName),
-				slog.String("host", r.Host),
-			)
-			http.Error(w, "SNI and Host header mismatch", http.StatusBadRequest)
-			return
-		}
-	}
 
 	// Clone tunnelInfo so a transform that mutates the annotations map can't
 	// leak state into sibling requests that share the same tunnel.
@@ -378,8 +500,42 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		Mode:       transform.ModeMITM,
 		Tunnel:     tctx.Tunnel,
 	}
-	pl, finish := p.beginPipelineRun(result)
+	// In tenancy mode every request must belong to a tenant, and each
+	// request inside a tunnel resolves its tenant again: refreshed configs,
+	// control-plane refusals, invalidations and expiry take effect on the
+	// tunnel's next request.
+	var tenancyRej *tenancy.Rejection
+	var tenantToken *tenant.Token
+	if p.tenancy != nil {
+		if tnt == nil {
+			tenancyRej = tenancyMissing
+		} else {
+			tenantToken = tnt.Token
+			current, rej := p.tenancy.Resolve(r.Context(), tnt.Token)
+			tnt, tenancyRej = current, rej
+		}
+	}
+
+	pl, finish := p.beginPipelineRun(result, tnt)
 	defer finish()
+	if result.Tenant == nil {
+		result.Tenant = tenantToken
+	}
+
+	if reason, msg := p.validateRequest(r, tunnelInfo); reason != "" {
+		markInvalidRequest(result, reason)
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
+
+	if tenancyRej != nil {
+		markTenancyReject(result, tenancyRej)
+		writeTenancyRejection(w, tenancyRej)
+		return
+	}
+	if tnt != nil {
+		r = r.WithContext(tenant.WithToken(r.Context(), tnt.Token))
+	}
 
 	if !p.isReady() {
 		markNotReady(result)
@@ -389,7 +545,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	bodyLimits := pl.BodyLimits()
 	// Wrap request body for lazy buffering by transforms.
-	r.Body = transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
+	origReqBody := transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
+	r.Body = origReqBody
+	defer origReqBody.Close()
 
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
@@ -446,11 +604,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 	}
 
-	// WebSocket upgrade: hijack and proxy bidirectionally
+	// WebSocket upgrade: relay raw bytes only once upstream accepts it.
 	if isWebSocketUpgrade(r) {
-		result.Action = transform.ActionContinue
-		result.StatusCode = http.StatusSwitchingProtocols
-		p.handleWebSocket(w, r, scheme, host)
+		p.handleWebSocket(w, r, scheme, host, pl, tctx, result)
 		return
 	}
 
@@ -511,25 +667,51 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	sanitizeUpstreamHeaders(upstreamReq.Header)
+	// Strip client Accept-Encoding on MCP-matched requests so Go's
+	// http.Transport negotiates and decompresses gzip transparently instead
+	// of handing compressed bytes to the MCP response filter.
+	if mcpServer != nil {
+		upstreamReq.Header.Del("Accept-Encoding")
+	}
 	// If a transform buffered the request body, set ContentLength so the
 	// upstream receives a Content-Length header instead of chunked encoding.
 	// Otherwise, preserve the original Content-Length from the client.
 	if reqBodyLen >= 0 {
 		upstreamReq.ContentLength = int64(reqBodyLen)
 	} else {
-		upstreamReq.ContentLength = r.ContentLength
+		upstreamReq.ContentLength = reqBody.ForwardedLength(r.ContentLength)
 	}
 
 	var replayBody []byte
 	replayable := false
-	responseRetryEnabled := p.responseRetryHandler != nil && responseRetryEligible(upstreamReq)
-	if responseRetryEnabled {
+	replayEligible := responseRetryEligible(upstreamReq)
+	responseRetryEnabled := p.responseRetryHandler != nil && replayEligible
+	// Buffer small bodies even without response retry so the transport can
+	// replay them when an HTTP/2 upstream refuses the stream (REFUSED_STREAM).
+	// Speculative buffering is bounded by an aggregate in-flight budget; when
+	// exhausted, fall back to streaming directly to upstream.
+	shouldBufferReplay := responseRetryEnabled
+	prepareLimit := bodyLimits.MaxRequestBodyBytes
+	if !shouldBufferReplay && replayEligible && prepareLimit > 0 && upstreamReq.ContentLength <= prepareLimit {
+		if p.replayBufferBudget.reserve(upstreamReq.ContentLength) {
+			reserved := upstreamReq.ContentLength
+			defer p.replayBufferBudget.release(reserved)
+			shouldBufferReplay = true
+			if reserved > 0 {
+				prepareLimit = reserved
+			}
+		}
+	}
+	if shouldBufferReplay {
 		upstreamReq.Body, replayBody, replayable, err = prepareReplayBody(
 			upstreamReq.Body,
 			upstreamReq.ContentLength,
-			bodyLimits.MaxRequestBodyBytes,
+			prepareLimit,
 		)
 		if err != nil {
+			if markIfClientCancel(r, err, result) {
+				return
+			}
 			result.Action = transform.ActionContinue
 			result.StatusCode = http.StatusBadGateway
 			result.Err = err
@@ -538,7 +720,26 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 		if replayable {
 			upstreamReq.ContentLength = int64(len(replayBody))
+			if len(replayBody) == 0 {
+				upstreamReq.Body = http.NoBody
+				upstreamReq.GetBody = func() (io.ReadCloser, error) {
+					return http.NoBody, nil
+				}
+			} else {
+				upstreamReq.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(replayBody)), nil
+				}
+			}
 		}
+	}
+
+	// net/http treats ContentLength 0 with any Body other than nil or NoBody as
+	// an unknown length, so an empty request would be sent upstream as if it had
+	// a body. This must run after prepareReplayBody, which rewraps the body. It
+	// is deliberately not applied to the authorized replay below: NoBody lets the
+	// transport resend idempotent requests, which could repeat a paid request.
+	if upstreamReq.ContentLength == 0 {
+		upstreamReq.Body = http.NoBody
 	}
 
 	resp, err := p.doUpstream(upstreamReq)
@@ -565,6 +766,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 			replayReq := upstreamReq.Clone(r.Context())
 			replayReq.Body = io.NopCloser(bytes.NewReader(replayBody))
 			replayReq.ContentLength = int64(len(replayBody))
+			// The authorized replay must reach upstream at most once.
+			replayReq.GetBody = nil
 			replayReq.Header = upstreamReq.Header.Clone()
 			for name, values := range decision.Headers {
 				replayReq.Header.Del(name)
@@ -765,25 +968,30 @@ func sanitizeUpstreamHeaders(h http.Header) {
 	}
 }
 
-// handleWebSocket hijacks the client connection and proxies raw bytes
-// bidirectionally to the upstream WebSocket server.
-func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme, host string) {
-	// Dial the upstream
-	upstreamScheme := "ws"
-	if scheme == "https" {
-		upstreamScheme = "wss"
+// handleWebSocket forwards a WebSocket upgrade request and, only if the
+// upstream completes the handshake with 101 Switching Protocols, hijacks the
+// client connection and relays raw bytes bidirectionally. A refused upgrade is
+// returned to the client as an ordinary HTTP response so the client
+// connection stays under the HTTP server and every later request on it is
+// still subject to the transform pipeline.
+func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme, host string, pl *transform.Pipeline, tctx *transform.TransformContext, result *transform.PipelineResult) {
+	fail := func(err error) {
+		if markIfClientCancel(r, err, result) {
+			return
+		}
+		result.Action = transform.ActionContinue
+		result.StatusCode = http.StatusBadGateway
+		result.Err = err
+		http.Error(w, "bad gateway", http.StatusBadGateway)
 	}
 
-	var upstreamConn net.Conn
-	var err error
-
-	upstreamHost := host
+	upstreamAddr := host
 	if _, _, splitErr := net.SplitHostPort(host); splitErr != nil {
-		if upstreamScheme == "wss" {
-			upstreamHost = host + ":443"
-		} else {
-			upstreamHost = host + ":80"
+		port := "80"
+		if scheme == "https" {
+			port = "443"
 		}
+		upstreamAddr = net.JoinHostPort(strings.Trim(host, "[]"), port)
 	}
 
 	dialer := &net.Dialer{
@@ -791,86 +999,145 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme, 
 		Resolver: p.resolver,
 		Control:  p.guard.DialControl,
 	}
-	if upstreamScheme == "wss" {
-		upstreamConn, err = tls.DialWithDialer(
-			dialer,
-			"tcp", upstreamHost,
-			&tls.Config{MinVersion: tls.VersionTLS12},
-		)
+	var upstreamConn net.Conn
+	var err error
+	if scheme == "https" {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
+		upstreamConn, err = tlsDialer.DialContext(r.Context(), "tcp", upstreamAddr)
 	} else {
-		upstreamConn, err = dialer.DialContext(r.Context(), "tcp", upstreamHost)
+		upstreamConn, err = dialer.DialContext(r.Context(), "tcp", upstreamAddr)
 	}
 	if err != nil {
 		p.logger.Error("websocket upstream dial failed",
 			slog.String("host", host),
 			slog.String("error", err.Error()),
 		)
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+		fail(err)
+		return
+	}
+	defer upstreamConn.Close()
+	// The request context ends when the client goes away or the handler
+	// returns; close the upstream then so a blocked read is released.
+	stop := context.AfterFunc(r.Context(), func() { _ = upstreamConn.Close() })
+	defer stop()
+
+	// Build the outbound request from the validated destination rather than
+	// re-serializing the inbound request line, so the authority the upstream
+	// routes on is exactly the one policy evaluated. Sanitize headers so
+	// client-supplied Proxy-Authorization, hop-by-hop headers, and
+	// Connection-named tokens are not leaked, then re-set the upgrade headers.
+	outReq := r.Clone(r.Context())
+	outReq.URL = &url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery}
+	outReq.Host = host
+	outReq.RequestURI = ""
+	sanitizeUpstreamHeaders(outReq.Header)
+	outReq.Header.Set("Connection", "Upgrade")
+	outReq.Header.Set("Upgrade", "websocket")
+
+	if err := outReq.Write(upstreamConn); err != nil {
+		p.logger.Error("websocket upstream write failed", slog.String("error", err.Error()))
+		fail(err)
 		return
 	}
 
-	// Sanitize the inbound request headers before serializing the upgrade
-	// upstream so client-supplied Proxy-Authorization, hop-by-hop headers,
-	// and Connection-named tokens are not leaked. Re-set the upgrade
-	// headers explicitly with the proxy's own values.
-	sanitizeUpstreamHeaders(r.Header)
-	r.Header.Set("Connection", "Upgrade")
-	r.Header.Set("Upgrade", "websocket")
-
-	// Write the rewritten HTTP upgrade request to upstream
-	if writeErr := r.Write(upstreamConn); writeErr != nil {
-		p.logger.Error("websocket upstream write failed", slog.String("error", writeErr.Error()))
-		upstreamConn.Close()
-		http.Error(w, "bad gateway", http.StatusBadGateway)
+	if timeout := p.transport.ResponseHeaderTimeout; timeout > 0 {
+		if err := upstreamConn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			fail(err)
+			return
+		}
+	}
+	upstreamBuf := bufio.NewReader(upstreamConn)
+	resp, err := http.ReadResponse(upstreamBuf, outReq)
+	if err != nil {
+		p.logger.Error("websocket upstream response read failed", slog.String("error", err.Error()))
+		fail(err)
+		return
+	}
+	defer resp.Body.Close()
+	if err := upstreamConn.SetReadDeadline(time.Time{}); err != nil {
+		fail(err)
 		return
 	}
 
-	// Hijack the client connection
+	if resp.StatusCode != http.StatusSwitchingProtocols ||
+		!strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") ||
+		!headerHasToken(resp.Header, "Connection", "upgrade") {
+		p.writeRefusedUpgrade(w, r, pl, tctx, result, resp)
+		return
+	}
+
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		p.logger.Error("websocket hijack not supported")
-		upstreamConn.Close()
+		result.Action = transform.ActionContinue
+		result.StatusCode = http.StatusInternalServerError
+		result.Err = errors.New("websocket hijack not supported")
 		http.Error(w, "websocket not supported", http.StatusInternalServerError)
 		return
 	}
 	clientConn, clientBuf, err := hj.Hijack()
 	if err != nil {
 		p.logger.Error("websocket hijack failed", slog.String("error", err.Error()))
-		upstreamConn.Close()
+		result.Action = transform.ActionContinue
+		result.StatusCode = http.StatusBadGateway
+		result.Err = err
 		return
 	}
 
-	// Proxy bidirectionally
-	var wg sync.WaitGroup
-	wg.Add(2)
+	result.Action = transform.ActionContinue
+	result.StatusCode = http.StatusSwitchingProtocols
 
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(upstreamConn, clientBuf); err != nil {
-			p.logger.Debug("websocket client->upstream copy error", slog.String("error", err.Error()))
-		}
-		// Signal upstream we're done writing
-		if tc, ok := upstreamConn.(*net.TCPConn); ok {
-			tc.CloseWrite()
-		}
-	}()
+	// Forward the upstream's handshake response verbatim (status line and
+	// headers; a 101 carries no body).
+	if _, err := clientBuf.WriteString("HTTP/1.1 " + resp.Status + "\r\n"); err != nil {
+		p.logger.Warn("websocket handshake write failed", slog.String("error", err.Error()))
+		clientConn.Close()
+		return
+	}
+	if err := resp.Header.Write(clientBuf); err != nil {
+		p.logger.Warn("websocket handshake write failed", slog.String("error", err.Error()))
+		clientConn.Close()
+		return
+	}
+	if _, err := clientBuf.WriteString("\r\n"); err != nil {
+		p.logger.Warn("websocket handshake write failed", slog.String("error", err.Error()))
+		clientConn.Close()
+		return
+	}
+	if err := clientBuf.Flush(); err != nil {
+		p.logger.Warn("websocket handshake write failed", slog.String("error", err.Error()))
+		clientConn.Close()
+		return
+	}
 
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(clientConn, upstreamConn); err != nil {
-			p.logger.Debug("websocket upstream->client copy error", slog.String("error", err.Error()))
-		}
-		// Signal client we're done writing
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			tc.CloseWrite()
-		}
-	}()
-
-	wg.Wait()
-	clientConn.Close()
-	upstreamConn.Close()
+	// Relay until either side closes or the proxy shuts down. Both buffered
+	// readers may hold bytes already read off the wire, so drain them first.
+	proxyBidi(p.shutdownCtx, newPeekedConn(clientConn, clientBuf.Reader), newPeekedConn(upstreamConn, upstreamBuf), p.logger, "websocket")
 
 	p.logger.Debug("websocket connection closed", slog.String("host", host))
+}
+
+// writeRefusedUpgrade returns an upstream's non-101 reply to a WebSocket
+// upgrade as an ordinary HTTP response, running response transforms as for
+// any other request. The upstream connection is not reused.
+func (p *Proxy) writeRefusedUpgrade(w http.ResponseWriter, r *http.Request, pl *transform.Pipeline, tctx *transform.TransformContext, result *transform.PipelineResult, resp *http.Response) {
+	sanitizeUpstreamHeaders(resp.Header)
+	resp.Body = transform.NewBufferedBody(resp.Body, pl.BodyLimits().MaxResponseBodyBytes)
+
+	finalResp, err := pl.ProcessResponse(r.Context(), tctx, r, resp, &result.ResponseTransforms)
+	if err != nil {
+		if markIfClientCancel(r, err, result) {
+			return
+		}
+		result.Action = transform.ActionContinue
+		result.StatusCode = http.StatusBadGateway
+		result.Err = err
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	result.Action = transform.ShortCircuitAction(result.ResponseTransforms)
+	result.StatusCode = finalResp.StatusCode
+	p.writeResponse(w, finalResp)
 }
 
 // isSSE detects a Server-Sent Events response.
@@ -915,14 +1182,22 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
 
 func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
 	copyHeaders(w.Header(), resp.Header)
-	// Forward upstream trailers (e.g. gRPC status) after the body.
+	// Forward upstream trailers (e.g. gRPC status) after the body. HTTP/1.1
+	// sends trailers only on a chunked body, so a response that has them drops
+	// any fixed length and declares their names before the header is written.
+	if len(resp.Trailer) > 0 {
+		w.Header().Del("Content-Length")
+	}
+	for name := range resp.Trailer {
+		w.Header().Add("Trailer", name)
+	}
 	defer writeTrailers(w, resp)
 	if buf, ok := resp.Body.(*transform.BufferedBody); ok {
 		// If a transform buffered the response body, set Content-Length
 		// from the buffered data. Otherwise preserve the upstream header
 		// as-is so clients that require Content-Length (e.g. Docker)
-		// work correctly.
-		if n := buf.Len(); n >= 0 {
+		// work correctly. A response with trailers stays chunked.
+		if n := buf.Len(); n >= 0 && len(resp.Trailer) == 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(int64(n), 10))
 		}
 		w.WriteHeader(resp.StatusCode)
@@ -995,13 +1270,40 @@ func markIfClientCancel(r *http.Request, err error, result *transform.PipelineRe
 }
 
 // containsDotSegments reports whether p has any "." or ".." path segment.
+// Backslash is treated as a separator (IIS, ASP.NET) and ";" path parameters
+// are ignored (Tomcat, Jetty, Spring), so "..\\" and "..;" are caught too.
 func containsDotSegments(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	isSep := func(r rune) bool { return r == '/' || r == '\\' }
+	for _, seg := range strings.FieldsFunc(p, isSep) {
+		seg, _, _ = strings.Cut(seg, ";")
 		if seg == "." || seg == ".." {
 			return true
 		}
 	}
 	return false
+}
+
+// sameAuthority reports whether an inner request's Host names the same origin
+// as the CONNECT target: host compared ASCII case-insensitively, port by value,
+// with the scheme's default port filled in when absent (RFC 9110 §4.2.3).
+func sameAuthority(innerHost, connectTarget, scheme string) bool {
+	def := "443"
+	if scheme == "http" {
+		def = "80"
+	}
+	ih, ip := hostPortOrDefault(innerHost, def)
+	ch, cp := hostPortOrDefault(connectTarget, def)
+	return hostmatch.ASCIILower(ih) == hostmatch.ASCIILower(ch) && ip == cp
+}
+
+// hostPortOrDefault splits host:port, using def when no port is present. A
+// bracketed IPv6 literal without a port is unwrapped so it compares equal to
+// the host net.SplitHostPort returns for the with-port form.
+func hostPortOrDefault(hostport, def string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"), def
 }
 
 func copyHeaders(dst, src http.Header) {

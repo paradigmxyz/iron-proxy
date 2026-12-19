@@ -95,7 +95,7 @@ func newFromConfig(c config, logger *slog.Logger, readFile func(string) ([]byte,
 	if c.Audience == "" {
 		return nil, fmt.Errorf("gcp_id_token: \"audience\" is required")
 	}
-	rules, err := hostmatch.CompileRules(c.Rules, "gcp_id_token")
+	rules, err := hostmatch.CompileRulesAllowRequireTLS(c.Rules, "gcp_id_token")
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +172,7 @@ func tokenSourceFromKeyfile(ctx context.Context, keyJSON []byte, audience string
 	if err := json.Unmarshal(keyJSON, &meta); err == nil {
 		email = meta.ClientEmail
 	}
-	return cfg.TokenSource(ctx), email, nil
+	return cfg.TokenSource(withOutboundHTTPClient(ctx)), email, nil
 }
 
 func (g *GCPIDToken) Name() string { return "gcp_id_token" }
@@ -282,7 +282,7 @@ func stubRequest(req *http.Request) (audience string, kind string, ok bool) {
 }
 
 func metadataIdentityAudience(req *http.Request) (string, bool) {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	if host != "metadata.google.internal" && host != "169.254.169.254" {
 		return "", false
 	}
@@ -304,7 +304,7 @@ func metadataIdentityAudience(req *http.Request) (string, bool) {
 }
 
 func jwtBearerIDTokenAudience(req *http.Request) (string, bool) {
-	host := hostmatch.StripPort(req.Host)
+	host := hostmatch.ASCIILower(hostmatch.StripPort(req.Host))
 	path := ""
 	if req.URL != nil {
 		path = req.URL.Path

@@ -217,6 +217,24 @@ func TestParseDecision_MalformedJSON(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestReadCappedBody_TrimsSplitUTF8Rune(t *testing.T) {
+	head := `{"cmd":"curl https://evil.example","note":"`
+	pad := MaxBodyBytes - 1 - len(head)
+	body := []byte(head + strings.Repeat("A", pad) + "😀\"}")
+
+	req := httptest.NewRequest("POST", "https://api.example.com/v1/messages", strings.NewReader(string(body)))
+	req.Host = "api.example.com"
+
+	data, truncated, err := readCappedBody(req)
+	require.NoError(t, err)
+	require.True(t, truncated)
+
+	env, err := buildEnvelope(req, data, truncated)
+	require.NoError(t, err)
+	require.Contains(t, string(env), "curl https://evil.example")
+	require.NotContains(t, string(env), "body omitted: contains non-UTF-8 bytes")
+}
+
 func indexOf(ss []string, target string) int {
 	for i, s := range ss {
 		if s == target {

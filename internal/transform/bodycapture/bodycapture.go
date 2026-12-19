@@ -94,7 +94,7 @@ func (b *bodyCapture) TransformRequest(_ context.Context, tctx *transform.Transf
 	if len(data) == 0 {
 		return cont, nil
 	}
-	truncated := false
+	truncated := bb.Truncated()
 	if int64(len(data)) > b.maxRequestBodyBytes {
 		data = data[:b.maxRequestBodyBytes]
 		truncated = true

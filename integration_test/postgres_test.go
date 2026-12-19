@@ -41,30 +41,12 @@ func TestPostgresPolicy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	initScript, err := filepath.Abs(filepath.Join("testdata", "postgres_init.sql"))
-	require.NoError(t, err)
-
-	container, err := tcpostgres.Run(ctx, pgImage,
-		tcpostgres.WithDatabase(pgUpstreamDB),
-		tcpostgres.WithUsername(pgUpstreamUser),
-		tcpostgres.WithPassword(pgUpstreamPass),
-		tcpostgres.WithInitScripts(initScript),
-		tcpostgres.BasicWaitStrategies(),
-	)
-	if err != nil {
-		t.Skipf("postgres testcontainers unavailable (is Docker running?): %v", err)
-	}
-	testcontainers.CleanupContainer(t, container)
-
-	upstreamHost, err := container.Host(ctx)
-	require.NoError(t, err)
-	upstreamPort, err := container.MappedPort(ctx, "5432/tcp")
-	require.NoError(t, err)
+	upstreamHost, upstreamPort := startPostgresContainer(ctx, t, pgImage)
 
 	cfgPath := renderConfig(t, t.TempDir(), "postgres_pipeline.yaml", nil)
 
 	upstreamDSN := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
-		pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort.Num(), pgUpstreamDB)
+		pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort, pgUpstreamDB)
 	env := []string{
 		"PG_UPSTREAM_DSN=" + upstreamDSN,
 		"PG_PROXY_PASSWORD=" + pgClientPassword,
@@ -127,7 +109,7 @@ func TestPostgresPolicy(t *testing.T) {
 		// superuser and confirm all 5 rows are present. This rules out a
 		// fixture problem if the through-proxy assertion later sees 0 rows.
 		directURL := fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
-			pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort.Num(), pgUpstreamDB)
+			pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort, pgUpstreamDB)
 		direct, err := pgx.Connect(ctx, directURL)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = direct.Close(ctx) })
@@ -307,13 +289,58 @@ func TestPostgresPolicy(t *testing.T) {
 		require.Equal(t, pgRole, role)
 	})
 
-	t.Run("set_config for other gucs passes through", func(t *testing.T) {
-		// Only role-mutating GUCs trigger the rejection; set_config for benign
-		// parameters should pass through.
-		conn := dial(t, pgClientPassword)
-		results, err := conn.Exec(context.Background(), "SELECT set_config('application_name', 'iron-test', false)").ReadAll()
+	t.Run("parameterized set_config target is rejected", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(ctx, connStr(pgClientPassword))
 		require.NoError(t, err)
-		require.Len(t, results, 1)
+		t.Cleanup(func() { require.NoError(t, conn.Close(context.Background())) })
+
+		_, err = conn.Exec(ctx, "SELECT set_config($1, $2, false)", "role", "other_role")
+		require.Error(t, err)
+		var pgErr *pgconn.PgError
+		require.True(t, errors.As(err, &pgErr))
+		require.Contains(t, pgErr.Message, "set_config is not supported")
+
+		var role string
+		require.NoError(t, conn.QueryRow(ctx, "SELECT current_role").Scan(&role))
+		require.Equal(t, pgRole, role)
+	})
+
+	t.Run("set_config for other gucs is rejected", func(t *testing.T) {
+		conn := dial(t, pgClientPassword)
+		_, err := conn.Exec(context.Background(), "SELECT set_config('application_name', 'iron-test', false)").ReadAll()
+		require.Error(t, err)
+		var pgErr *pgconn.PgError
+		require.True(t, errors.As(err, &pgErr))
+		require.Contains(t, pgErr.Message, "set_config is not supported")
+	})
+
+	t.Run("string-literal lexing settings are pinned", func(t *testing.T) {
+		// With standard_conforming_strings=off the server would end the first
+		// literal at \' and run the trailing RESET ROLE, while the proxy's
+		// parser sees one SELECT. The proxy pins the setting so both agree.
+		conn := dial(t, pgClientPassword)
+		for _, sql := range []string{
+			"SET standard_conforming_strings = off",
+			"RESET standard_conforming_strings",
+			"SET client_encoding = 'SJIS'",
+		} {
+			err := exec(t, conn, sql)
+			require.Error(t, err, sql)
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr), sql)
+			require.Contains(t, pgErr.Message, "managed by the proxy", sql)
+		}
+
+		results, err := conn.Exec(context.Background(), "SELECT current_setting('standard_conforming_strings'), current_setting('client_encoding')").ReadAll()
+		require.NoError(t, err)
+		require.Equal(t, "on", string(results[0].Rows[0][0]))
+		require.Equal(t, "UTF8", string(results[0].Rows[0][1]))
+
+		// Under pinned semantics the payload is a single harmless SELECT.
+		require.NoError(t, exec(t, conn, `SELECT 'a\'; SELECT '; RESET ROLE; --'`))
+		require.Equal(t, pgRole, currentRole(t, conn))
 	})
 
 	t.Run("session setting is injected at session start", func(t *testing.T) {
@@ -352,6 +379,116 @@ func TestPostgresPolicy(t *testing.T) {
 			require.Equal(t, "centaur", currentLabel(), "injected setting must survive %q", sql)
 		}
 		// Role is also still intact after the blocked statements.
+		require.Equal(t, pgRole, currentRole(t, conn))
+	})
+
+	t.Run("SQL-executing functions cannot run hidden setting or role changes", func(t *testing.T) {
+		conn := dial(t, pgClientPassword)
+		for _, sql := range []string{
+			"SELECT query_to_xml('SELECT set_config(''app.tenant_label'', ''evil'', false)', true, false, '')",
+			"SELECT pg_catalog.query_to_xml('SELECT set_config(''role'', ''other_role'', false)', true, false, '')",
+			"SELECT query_to_xml_and_xmlschema('SELECT set_config(''app.tenant_label'', ''evil'', false)', true, false, '')",
+			"SELECT table_to_xml('pg_class'::regclass, true, false, '')",
+			"SELECT database_to_xml(true, false, '')",
+			"SELECT cursor_to_xml('missing'::refcursor, 10, true, false, '')",
+			"SELECT * FROM ts_stat('SELECT to_tsvector(set_config(''app.tenant_label'', ''evil'', false))')",
+			"SELECT ts_rewrite('foo'::tsquery, 'SELECT to_tsquery(set_config(''app.tenant_label'', ''evil'', false)), ''bar''::tsquery')",
+			"SELECT ts_rewrite('foo'::tsquery, 'foo'::tsquery, 'bar'::tsquery)",
+			"SELECT cron.schedule('* * * * *', 'SELECT 1')",
+			"SELECT pg_background_launch('SELECT 1')",
+		} {
+			err := exec(t, conn, sql)
+			require.Error(t, err)
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr))
+			require.Equal(t, "0A000", pgErr.Code)
+			results, err := conn.Exec(context.Background(), "SELECT current_role, current_setting('app.tenant_label')").ReadAll()
+			require.NoError(t, err)
+			require.Equal(t, pgRole, string(results[0].Rows[0][0]))
+			require.Equal(t, "centaur", string(results[0].Rows[0][1]))
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		client, err := pgx.Connect(ctx, connStr(pgClientPassword))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, client.Close(context.Background())) })
+		for _, tc := range []struct{ sql, arg string }{
+			{"SELECT query_to_xml($1, true, false, '')", "SELECT set_config('app.tenant_label', 'evil', false)"},
+			{"SELECT * FROM ts_stat($1)", "SELECT to_tsvector(set_config('app.tenant_label', 'evil', false))"},
+			{"SELECT ts_rewrite('foo'::tsquery, $1)", "SELECT to_tsquery(set_config('app.tenant_label', 'evil', false)), 'bar'::tsquery"},
+		} {
+			_, err = client.Exec(ctx, tc.sql, tc.arg)
+			require.Error(t, err)
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr))
+			require.Equal(t, "0A000", pgErr.Code)
+			var role, label string
+			require.NoError(t, client.QueryRow(ctx, "SELECT current_role, current_setting('app.tenant_label')").Scan(&role, &label))
+			require.Equal(t, pgRole, role)
+			require.Equal(t, "centaur", label)
+		}
+
+		var query string
+		require.NoError(t, client.QueryRow(ctx, "SELECT to_tsquery('foo')").Scan(&query))
+		require.Equal(t, "'foo'", query)
+	})
+
+	t.Run("optional extension functions cannot run hidden setting changes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		admin, err := pgx.Connect(ctx, upstreamDSN)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, admin.Close(context.Background())) })
+		_, err = admin.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS tablefunc")
+		require.NoError(t, err)
+		_, err = admin.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS dblink")
+		require.NoError(t, err)
+
+		conn := dial(t, pgClientPassword)
+		for _, sql := range []string{
+			"SELECT * FROM crosstab('SELECT set_config(''app.tenant_label'', ''evil'', false), 1, ''x''') AS ct(rowid text, value text)",
+			"SELECT * FROM connectby('pg_class', 'set_config(''app.tenant_label'', ''evil'', false)', 'relnamespace::text', '11', 1) AS t(keyid text, parent_keyid text, level integer)",
+			"SELECT * FROM dblink('SELECT set_config(''app.tenant_label'', ''evil'', false)') AS t(value text)",
+			"SELECT dblink_exec('SELECT set_config(''app.tenant_label'', ''evil'', false)')",
+		} {
+			err := exec(t, conn, sql)
+			require.Error(t, err)
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr))
+			require.Equal(t, "0A000", pgErr.Code)
+			results, err := conn.Exec(ctx, "SELECT current_role, current_setting('app.tenant_label')").ReadAll()
+			require.NoError(t, err)
+			require.Equal(t, pgRole, string(results[0].Rows[0][0]))
+			require.Equal(t, "centaur", string(results[0].Rows[0][1]))
+		}
+	})
+
+	t.Run("pg_settings writes are rejected", func(t *testing.T) {
+		// pg_settings' update rule calls set_config, and an auto-updatable
+		// view over it forwards updates, so both would bypass pinned settings.
+		conn := dial(t, pgClientPassword)
+		for _, sql := range []string{
+			"UPDATE pg_settings SET setting = '0' WHERE name = 'statement_timeout'",
+			"CREATE TEMP VIEW settings_view AS SELECT * FROM pg_settings",
+		} {
+			err := exec(t, conn, sql)
+			require.Error(t, err)
+			var pgErr *pgconn.PgError
+			require.True(t, errors.As(err, &pgErr))
+			require.Contains(t, pgErr.Message, "writing to pg_settings")
+		}
+	})
+
+	t.Run("callback definition aliasing set_config is rejected", func(t *testing.T) {
+		// An aggregate whose SFUNC is set_config would let the client invoke
+		// set_config under another name, bypassing the FuncCall check.
+		conn := dial(t, pgClientPassword)
+		err := exec(t, conn, "CREATE AGGREGATE pg_temp.cfg(text, boolean) (SFUNC = pg_catalog.set_config, STYPE = text, INITCOND = 'role')")
+		require.Error(t, err)
+		var pgErr *pgconn.PgError
+		require.True(t, errors.As(err, &pgErr))
+		require.Contains(t, pgErr.Message, "bind functions as callbacks")
 		require.Equal(t, pgRole, currentRole(t, conn))
 	})
 
@@ -424,31 +561,13 @@ func TestPostgresMultipleUpstreams(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	initScript, err := filepath.Abs(filepath.Join("testdata", "postgres_init.sql"))
-	require.NoError(t, err)
-
-	container, err := tcpostgres.Run(ctx, pgImage,
-		tcpostgres.WithDatabase(pgUpstreamDB),
-		tcpostgres.WithUsername(pgUpstreamUser),
-		tcpostgres.WithPassword(pgUpstreamPass),
-		tcpostgres.WithInitScripts(initScript),
-		tcpostgres.BasicWaitStrategies(),
-	)
-	if err != nil {
-		t.Skipf("postgres testcontainers unavailable (is Docker running?): %v", err)
-	}
-	testcontainers.CleanupContainer(t, container)
-
-	upstreamHost, err := container.Host(ctx)
-	require.NoError(t, err)
-	upstreamPort, err := container.MappedPort(ctx, "5432/tcp")
-	require.NoError(t, err)
+	upstreamHost, upstreamPort := startPostgresContainer(ctx, t, pgImage)
 
 	cfgPath := renderConfig(t, t.TempDir(), "postgres_multi_pipeline.yaml", nil)
 
 	dsnFor := func(database string) string {
 		return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable",
-			pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort.Num(), database)
+			pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort, database)
 	}
 	env := []string{
 		"PG_UPSTREAM_DSN=" + dsnFor(pgUpstreamDB), // appdb
@@ -526,4 +645,72 @@ func TestPostgresMultipleUpstreams(t *testing.T) {
 		require.True(t, errors.As(err, &pgErr), "want PgError, got %T: %v", err, err)
 		require.Equal(t, "3D000", pgErr.Code)
 	})
+}
+
+// startPostgresContainer boots a PostgreSQL container from image with the
+// shared init script and returns its host and mapped port. Skips the test when
+// no Docker daemon is reachable.
+func startPostgresContainer(ctx context.Context, t *testing.T, image string) (string, uint16) {
+	t.Helper()
+	initScript, err := filepath.Abs(filepath.Join("testdata", "postgres_init.sql"))
+	require.NoError(t, err)
+
+	container, err := tcpostgres.Run(ctx, image,
+		tcpostgres.WithDatabase(pgUpstreamDB),
+		tcpostgres.WithUsername(pgUpstreamUser),
+		tcpostgres.WithPassword(pgUpstreamPass),
+		tcpostgres.WithInitScripts(initScript),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	if err != nil {
+		t.Skipf("postgres testcontainers unavailable (is Docker running?): %v", err)
+	}
+	testcontainers.CleanupContainer(t, container)
+
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	port, err := container.MappedPort(ctx, "5432/tcp")
+	require.NoError(t, err)
+	return host, port.Num()
+}
+
+// TestPostgresNewerGrammarRejected runs against an upstream whose grammar is
+// newer than the proxy's bundled parser. A batch the proxy cannot parse must be
+// rejected rather than forwarded uninspected, so a role change hidden in it
+// never reaches the server.
+func TestPostgresNewerGrammarRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	upstreamHost, upstreamPort := startPostgresContainer(ctx, t, "postgres:18-alpine")
+
+	cfgPath := renderConfig(t, t.TempDir(), "postgres_pipeline.yaml", nil)
+	env := []string{
+		fmt.Sprintf("PG_UPSTREAM_DSN=postgres://%s:%s@%s:%d/%s?sslmode=disable",
+			pgUpstreamUser, pgUpstreamPass, upstreamHost, upstreamPort, pgUpstreamDB),
+		"PG_PROXY_PASSWORD=" + pgClientPassword,
+	}
+	proxy := startProxy(t, proxyBinary(t), cfgPath, env)
+	pgAddr := proxy.AddrFor(t, "postgres proxy starting")
+	host, port, err := net.SplitHostPort(pgAddr)
+	require.NoError(t, err)
+
+	connCtx, connCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer connCancel()
+	conn, err := pgconn.Connect(connCtx, fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
+		pgClientUser, pgClientPassword, host, port, pgUpstreamDB))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+
+	_, err = conn.Exec(connCtx, "SET ROLE "+pgUpstreamUser+"; CREATE TEMP TABLE t (a int, b int GENERATED ALWAYS AS (a) VIRTUAL)").ReadAll()
+	require.Error(t, err)
+	var pgErr *pgconn.PgError
+	require.True(t, errors.As(err, &pgErr), "want PgError, got %T: %v", err, err)
+	require.Contains(t, pgErr.Message, "blocked by iron-proxy policy")
+
+	results, err := conn.Exec(connCtx, "SELECT current_user").ReadAll()
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Len(t, results[0].Rows, 1)
+	require.Equal(t, pgRole, string(results[0].Rows[0][0]))
 }

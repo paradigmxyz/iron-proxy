@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 
 	"github.com/ironsh/iron-proxy/internal/certcache"
 	"github.com/ironsh/iron-proxy/internal/responseretry"
@@ -850,14 +849,18 @@ func TestIntegration_CONNECT_HTTP2(t *testing.T) {
 	}
 
 	// HTTP/2 client that CONNECT-tunnels through the proxy and trusts the MITM CA.
+	clientTLSConfig := &tls.Config{
+		RootCAs:    caPool,
+		ServerName: allowedHost,
+		NextProtos: []string{"h2"},
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
 	client := &http.Client{
-		Transport: &http2.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    caPool,
-				ServerName: allowedHost,
-				NextProtos: []string{"h2"},
-			},
-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+		Transport: &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: clientTLSConfig,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
 				if err != nil {
 					return nil, err
@@ -875,7 +878,7 @@ func TestIntegration_CONNECT_HTTP2(t *testing.T) {
 					_ = conn.Close()
 					return nil, fmt.Errorf("CONNECT failed: %d", resp.StatusCode)
 				}
-				tlsConn := tls.Client(conn, cfg)
+				tlsConn := tls.Client(conn, clientTLSConfig)
 				if err := tlsConn.HandshakeContext(ctx); err != nil {
 					_ = conn.Close()
 					return nil, err
@@ -952,6 +955,41 @@ func trailerUpstream(t *testing.T) *httptest.Server {
 	return s
 }
 
+// TestIntegration_DirectHTTPS_HTTP1Trailers verifies an HTTP/1.1 client gets the
+// upstream's trailers too, which needs a chunked body rather than a fixed length.
+func TestIntegration_DirectHTTPS_HTTP1Trailers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	upstream := trailerUpstream(t)
+	defer upstream.Close()
+
+	const fakeHost = "direct-h1.example.com"
+	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"http/1.1"}},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", httpsAddr)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get("https://" + fakeHost + "/test")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, 1, resp.ProtoMajor, "client must speak HTTP/1.1 to the proxy")
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "trailer body", string(body))
+	require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
+}
+
 // TestIntegration_DirectHTTPS_HTTP2 verifies the direct HTTPS MITM listener
 // (not the CONNECT tunnel) negotiates h2 and forwards response trailers.
 func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
@@ -966,11 +1004,15 @@ func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
 	const fakeHost = "direct-h2.example.com"
 	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
 
+	clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"h2"}}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
 	client := &http.Client{
-		Transport: &http2.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"h2"}},
-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-				return (&tls.Dialer{Config: cfg}).DialContext(ctx, "tcp", httpsAddr)
+		Transport: &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: clientTLSConfig,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
 			},
 		},
 	}
@@ -986,4 +1028,87 @@ func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "trailer body", string(body))
 	require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
+}
+
+// bodyReadingTransform reads the request body, like any match_body transform.
+type bodyReadingTransform struct {
+	replacement []byte
+}
+
+func (bodyReadingTransform) Name() string { return "body_reader" }
+
+func (b bodyReadingTransform) TransformRequest(_ context.Context, _ *transform.TransformContext, req *http.Request) (*transform.TransformResult, error) {
+	if _, err := io.ReadAll(req.Body); err != nil {
+		return nil, err
+	}
+	if b.replacement != nil {
+		transform.RequireBufferedBody(req.Body).ReplaceBuffered(b.replacement)
+	}
+	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
+func (bodyReadingTransform) TransformResponse(_ context.Context, _ *transform.TransformContext, _ *http.Request, _ *http.Response) (*transform.TransformResult, error) {
+	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
+func TestIntegration_RequestBodyBeyondLimitIsForwarded(t *testing.T) {
+	const limit = 8
+	const body = "0123456789abcdef"
+
+	cases := []struct {
+		name          string
+		replacement   []byte
+		contentLength int64
+		wantBody      string
+		wantLength    int64
+	}{
+		{name: "content length", contentLength: int64(len(body)), wantBody: body, wantLength: int64(len(body))},
+		{name: "chunked", contentLength: -1, wantBody: body, wantLength: -1},
+		{
+			name:          "replaced prefix with content length",
+			replacement:   []byte("ABCDEFGHIJ"),
+			contentLength: int64(len(body)),
+			wantBody:      "ABCDEFGHIJ89abcdef",
+			wantLength:    18,
+		},
+		{
+			name:          "replaced prefix chunked",
+			replacement:   []byte("ABCDEFGHIJ"),
+			contentLength: -1,
+			wantBody:      "ABCDEFGHIJ89abcdef",
+			wantLength:    -1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody string
+			var gotLength int64
+			upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				gotBody = string(data)
+				gotLength = r.ContentLength
+			}))
+			defer upstream.Close()
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			pipeline := transform.NewPipeline(
+				[]transform.Transformer{bodyReadingTransform{replacement: tc.replacement}},
+				transform.BodyLimits{MaxRequestBodyBytes: limit},
+				logger,
+			)
+			p := New(Options{Pipeline: transform.NewPipelineHolder(pipeline), Logger: logger})
+
+			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/upload", strings.NewReader(body))
+			req.ContentLength = tc.contentLength
+			recorder := httptest.NewRecorder()
+
+			p.handleDirectHTTP(recorder, req)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Equal(t, tc.wantBody, gotBody)
+			require.Equal(t, tc.wantLength, gotLength)
+		})
+	}
 }
