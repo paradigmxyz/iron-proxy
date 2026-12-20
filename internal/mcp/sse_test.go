@@ -70,3 +70,40 @@ func TestRewriteDataMultiline(t *testing.T) {
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n\n"), "\n")
 	require.Equal(t, []string{"data: a", "data: b", "data: c"}, lines)
 }
+
+func TestReadSSELineOversizeNewlinelessFails(t *testing.T) {
+	// Newline-less stream larger than maxSSELineBytes must fail rather than
+	// buffering unboundedly.
+	stream := io.LimitReader(repeatByteReader{'a'}, maxSSELineBytes+1024)
+	br := bufio.NewReader(stream)
+
+	ev, err := readSSEEvent(br)
+	require.Error(t, err)
+	require.Nil(t, ev)
+	require.Contains(t, err.Error(), "sse line exceeds limit")
+}
+
+func TestReadSSEEventOversizeMultilineFails(t *testing.T) {
+	// Multiple valid lines whose combined size exceeds maxSSEEventBytes.
+	line := "data: " + strings.Repeat("x", 512<<10) + "\n" // ~512 KiB per line
+	var buf strings.Builder
+	for i := 0; i < 10; i++ { // ~5 MiB > 4 MiB maxSSEEventBytes
+		buf.WriteString(line)
+	}
+	buf.WriteByte('\n')
+
+	br := bufio.NewReader(strings.NewReader(buf.String()))
+	ev, err := readSSEEvent(br)
+	require.Error(t, err)
+	require.Nil(t, ev)
+	require.Contains(t, err.Error(), "sse event exceeds limit")
+}
+
+type repeatByteReader struct{ b byte }
+
+func (r repeatByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
+}

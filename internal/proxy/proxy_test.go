@@ -31,6 +31,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/allowlist"
 )
 
 func testLogger() *slog.Logger {
@@ -1366,4 +1367,28 @@ func TestHTTPProxy_FailsClosedUntilReady(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func TestGetCertificate_DisallowedSNIDoesNotMintCert(t *testing.T) {
+	al, err := allowlist.New([]string{"allowed.example.com"}, nil)
+	require.NoError(t, err)
+
+	p, _, httpsAddr, pool := startProxyWithTransforms(t, []transform.Transformer{al})
+
+	// TLS handshake with a disallowed SNI must fail before minting/caching a cert.
+	conn, err := tls.Dial("tcp", httpsAddr, &tls.Config{
+		ServerName: "evil.example.com",
+		RootCAs:    pool,
+	})
+	require.Error(t, err)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.Equal(t, 0, p.certCache.Len(), "disallowed SNI must not mint or cache a leaf cert")
+
+	// Allowed SNI succeeds and caches a single leaf cert.
+	cert, err := p.getCertificate(&tls.ClientHelloInfo{ServerName: "allowed.example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+	require.Equal(t, 1, p.certCache.Len())
 }

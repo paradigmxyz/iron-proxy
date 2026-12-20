@@ -4,13 +4,15 @@
 package judge
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
-	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -179,6 +181,31 @@ func (j *Judge) TransformRequest(ctx context.Context, tctx *transform.TransformC
 	ann.set("judge.instance", j.name)
 	ann.set("judge.model", j.adapter.Model())
 
+	// Read and validate the full request before acquiring the circuit breaker
+	// or concurrency semaphore so slow-trickle bodies cannot pin judge slots
+	// and uninspectable client requests do not trip the backend breaker.
+	body, bodyTruncated, err := readCappedBody(req)
+	if err != nil {
+		ann.emitReject("reading request body: " + err.Error())
+		return &transform.TransformResult{Action: transform.ActionReject}, nil
+	}
+	if bodyTruncated {
+		ann.emitReject(fmt.Sprintf("request body exceeds %d byte inspection limit", MaxBodyBytes))
+		return &transform.TransformResult{Action: transform.ActionReject}, nil
+	}
+
+	body, err = decodeContentEncoding(req.Header, body)
+	if err != nil {
+		ann.emitReject(err.Error())
+		return &transform.TransformResult{Action: transform.ActionReject}, nil
+	}
+
+	envelope, err := buildEnvelope(req, body, false)
+	if err != nil {
+		ann.emitReject(err.Error())
+		return &transform.TransformResult{Action: transform.ActionReject}, nil
+	}
+
 	permit, ok := j.breaker.allow()
 	if !ok {
 		ann.set("judge.circuit_breaker_tripped", true)
@@ -194,20 +221,6 @@ func (j *Judge) TransformRequest(ctx context.Context, tctx *transform.TransformC
 		return nil, ctx.Err()
 	}
 	defer func() { <-j.sem }()
-
-	body, bodyTruncated, err := readCappedBody(req)
-	if err != nil {
-		permit(false)
-		ann.emitFallback(j.fallback, "reading request body: "+err.Error())
-		return j.applyFallback(), nil
-	}
-
-	envelope, err := buildEnvelope(req, body, bodyTruncated)
-	if err != nil {
-		permit(false)
-		ann.emitFallback(j.fallback, "building envelope: "+err.Error())
-		return j.applyFallback(), nil
-	}
 
 	callCtx, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
@@ -274,18 +287,49 @@ func readCappedBody(req *http.Request) ([]byte, bool, error) {
 		data = data[:MaxBodyBytes]
 		truncated = true
 	}
-	if truncated {
-		// The byte-boundary cut may split a multi-byte UTF-8 rune, which would
-		// cause buildEnvelope to omit the entire body as non-UTF-8. Drop up to
-		// UTFMax-1 trailing bytes to land on a rune boundary.
-		for i := 0; i < utf8.UTFMax-1 && len(data) > 0; i++ {
-			if r, size := utf8.DecodeLastRune(data); r != utf8.RuneError || size > 1 {
-				break
-			}
-			data = data[:len(data)-1]
+	return data, truncated, nil
+}
+
+// decodeContentEncoding decodes a single gzip Content-Encoding bounded by
+// MaxBodyBytes, and rejects any other or chained Content-Encoding so the judge
+// never approves unreadable compressed bytes.
+func decodeContentEncoding(h http.Header, body []byte) ([]byte, error) {
+	var values []string
+	for k, vs := range h {
+		if http.CanonicalHeaderKey(k) == "Content-Encoding" {
+			values = append(values, vs...)
 		}
 	}
-	return data, truncated, nil
+	if len(values) == 0 {
+		return body, nil
+	}
+	if len(values) > 1 {
+		return nil, fmt.Errorf("unsupported chained Content-Encoding header")
+	}
+	enc := strings.TrimSpace(values[0])
+	if !strings.EqualFold(enc, "gzip") {
+		return nil, fmt.Errorf("unsupported Content-Encoding %q", enc)
+	}
+
+	gz, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("decoding gzip request body: %w", err)
+	}
+	defer func() {
+		_ = gz.Close() // best-effort cleanup on early return
+	}()
+
+	decoded, err := io.ReadAll(io.LimitReader(gz, int64(MaxBodyBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("decoding gzip request body: %w", err)
+	}
+	if len(decoded) > MaxBodyBytes {
+		return nil, fmt.Errorf("decompressed request body exceeds %d byte inspection limit", MaxBodyBytes)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("decoding gzip request body: %w", err)
+	}
+	return decoded, nil
 }
 
 // capRawOutput bounds audit log output to 2KB per spec.
@@ -321,6 +365,12 @@ func (a *annotator) set(key string, value any) {
 func (a *annotator) emitDuration() {
 	ms := float64(time.Since(a.start).Microseconds()) / 1000.0
 	a.tctx.Annotate("judge.duration_ms", ms)
+}
+
+func (a *annotator) emitReject(reason string) {
+	a.set("judge.decision", decisionDeny)
+	a.set("judge.reason", capReason(reason))
+	a.emitDuration()
 }
 
 func (a *annotator) emitFallback(mode fallbackMode, reason string) {

@@ -69,13 +69,11 @@ type headerKV struct {
 
 // requestEnvelope is the JSON payload sent to the LLM describing the HTTP request.
 type requestEnvelope struct {
-	Method           string     `json:"method"`
-	URL              string     `json:"url"`
-	Host             string     `json:"host"`
-	Headers          []headerKV `json:"headers"`
-	Body             string     `json:"body,omitempty"`
-	Warnings         []string   `json:"warnings,omitempty"`
-	MultipartSummary string     `json:"multipart_summary,omitempty"`
+	Method  string     `json:"method"`
+	URL     string     `json:"url"`
+	Host    string     `json:"host"`
+	Headers []headerKV `json:"headers"`
+	Body    string     `json:"body,omitempty"`
 }
 
 // Decision is the parsed JSON object returned by the LLM.
@@ -97,67 +95,69 @@ func buildSystemPrompt(policy string) string {
 }
 
 // buildEnvelope serializes the request into the JSON envelope sent to the LLM.
-// bodyTruncated must be true if the caller read up to MaxBodyBytes and there
-// was more body available beyond the cap.
+// It fails closed (returns an error) if any part of the request was truncated
+// or if the body contains non-UTF-8 bytes, so uninspected content cannot bypass
+// the judge.
 func buildEnvelope(req *http.Request, body []byte, bodyTruncated bool) ([]byte, error) {
-	env := requestEnvelope{
-		Method: req.Method,
-		Host:   req.Host,
+	if bodyTruncated {
+		return nil, fmt.Errorf("request body exceeds %d byte inspection limit", MaxBodyBytes)
 	}
 
 	urlStr := ""
 	if req.URL != nil {
 		urlStr = req.URL.String()
 	}
-	if truncated, origLen := truncateString(&urlStr, MaxURLBytes); truncated {
-		env.Warnings = append(env.Warnings, fmt.Sprintf("url truncated from %d to %d bytes", origLen, MaxURLBytes))
+	if len(urlStr) > MaxURLBytes {
+		return nil, fmt.Errorf("request URL exceeds %d byte inspection limit (%d bytes)", MaxURLBytes, len(urlStr))
 	}
-	env.URL = urlStr
 
-	env.Headers, env.Warnings = collectHeaders(req.Header, env.Warnings)
+	headers, err := collectHeaders(req.Header)
+	if err != nil {
+		return nil, err
+	}
+
+	env := requestEnvelope{
+		Method:  req.Method,
+		URL:     urlStr,
+		Host:    req.Host,
+		Headers: headers,
+	}
 
 	if len(body) > 0 {
-		if utf8.Valid(body) {
-			env.Body = string(body)
-		} else {
-			env.Warnings = append(env.Warnings, "body omitted: contains non-UTF-8 bytes")
+		if !utf8.Valid(body) {
+			return nil, fmt.Errorf("request body contains non-UTF-8 bytes")
 		}
-	}
-	if bodyTruncated {
-		env.Warnings = append(env.Warnings, fmt.Sprintf("body truncated to %d bytes; content beyond this cap was not shown", MaxBodyBytes))
-		// Multipart stub: full summarization is v0.14.
-		// TODO(v0.14): produce a structured summary of multipart parts that fit the cap.
-		if ct := req.Header.Get("Content-Type"); strings.HasPrefix(strings.ToLower(ct), "multipart/") {
-			env.MultipartSummary = "<truncated multipart body; full parsing in v0.14>"
-		}
+		env.Body = string(body)
 	}
 
 	return json.Marshal(env)
 }
 
-func collectHeaders(h http.Header, warnings []string) ([]headerKV, []string) {
+func collectHeaders(h http.Header) ([]headerKV, error) {
 	if len(h) == 0 {
-		return nil, warnings
+		return nil, nil
 	}
 
 	var out []headerKV
 	used := 0
-	truncated := false
 
-	emit := func(name, value string) bool {
+	emit := func(name, value string) error {
+		if len(value) > MaxHeaderValueBytes {
+			return fmt.Errorf("request header %q exceeds %d byte value inspection limit (%d bytes)", name, MaxHeaderValueBytes, len(value))
+		}
 		cost := len(name) + len(value)
 		if used+cost > MaxHeaderBytes {
-			truncated = true
-			return false
+			return fmt.Errorf("request headers exceed %d byte inspection limit", MaxHeaderBytes)
 		}
 		used += cost
 		out = append(out, headerKV{Name: name, Value: value})
-		return true
+		return nil
 	}
 
 	canonical := make(map[string][]string, len(h))
 	for k, vs := range h {
-		canonical[http.CanonicalHeaderKey(k)] = vs
+		ck := http.CanonicalHeaderKey(k)
+		canonical[ck] = append(canonical[ck], vs...)
 	}
 
 	for _, cname := range priorityHeadersCanonical {
@@ -165,58 +165,33 @@ func collectHeaders(h http.Header, warnings []string) ([]headerKV, []string) {
 		if !ok || len(vs) == 0 {
 			continue
 		}
-		value := capHeaderValue(joinHeader(vs))
-		if !emit(cname, value) {
-			break
+		if err := emit(cname, joinHeader(vs)); err != nil {
+			return nil, err
 		}
 	}
 
 	// Phase 2: remaining headers, alphabetical.
-	if !truncated {
-		var remaining []string
-		for k := range canonical {
-			if prioritySet[k] {
-				continue
-			}
-			remaining = append(remaining, k)
+	var remaining []string
+	for k := range canonical {
+		if prioritySet[k] {
+			continue
 		}
-		sort.Strings(remaining)
-		for _, k := range remaining {
-			value := capHeaderValue(joinHeader(canonical[k]))
-			if !emit(k, value) {
-				break
-			}
+		remaining = append(remaining, k)
+	}
+	sort.Strings(remaining)
+	for _, k := range remaining {
+		if err := emit(k, joinHeader(canonical[k])); err != nil {
+			return nil, err
 		}
 	}
 
-	if truncated {
-		warnings = append(warnings, fmt.Sprintf("headers truncated to fit %d byte budget", MaxHeaderBytes))
-	}
-
-	return out, warnings
-}
-
-func capHeaderValue(v string) string {
-	if len(v) <= MaxHeaderValueBytes {
-		return v
-	}
-	return v[:MaxHeaderValueBytes] + fmt.Sprintf("... [truncated, original %d bytes]", len(v))
+	return out, nil
 }
 
 // joinHeader joins multi-valued headers with ", " so the canonical form is
 // preserved when we emit a single slot per header name.
 func joinHeader(vs []string) string {
 	return strings.Join(vs, ", ")
-}
-
-// truncateString caps *s at max bytes in place. Returns (truncated, origLen).
-func truncateString(s *string, max int) (bool, int) {
-	orig := len(*s)
-	if orig <= max {
-		return false, orig
-	}
-	*s = (*s)[:max]
-	return true, orig
 }
 
 // parseDecision strips optional Markdown code fences, unmarshals the JSON, and
