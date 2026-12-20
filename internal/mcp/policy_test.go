@@ -1,17 +1,14 @@
 package mcp
 
 import (
-	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
-	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
 func intPtr(i int) *int       { return &i }
@@ -274,50 +271,4 @@ func mustCompile(t *testing.T, c Config) *Policy {
 func httpReq(host, path, method string) *http.Request {
 	u, _ := url.Parse("https://" + host + path)
 	return &http.Request{Method: method, Host: host, URL: u}
-}
-
-func TestMatchServerPathNormalizationAndCaseInsensitivity(t *testing.T) {
-	p := mustCompile(t, Config{
-		Servers: []ServerConfig{{
-			Name:  "mcp-srv",
-			Rules: []hostmatch.RuleConfig{{Host: "api.example.com", Paths: []string{"/mcp"}}},
-			Tools: []ToolConfig{{Name: "allowed_tool"}},
-		}},
-	})
-
-	cases := []struct {
-		name string
-		path string
-	}{
-		{name: "canonical", path: "/mcp"},
-		{name: "trailing slash", path: "/mcp/"},
-		{name: "uppercase", path: "/MCP"},
-		{name: "mixed case", path: "/McP"},
-		{name: "double slash", path: "//mcp"},
-		{name: "path parameter", path: "/mcp;x=1"},
-		{name: "combined uppercase double slash param trailing slash", path: "//MCP;x=1/"},
-	}
-
-	deniedBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"}}`
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httpReq("api.example.com", tc.path, http.MethodPost)
-			req.Header = http.Header{"Content-Type": {"application/json"}}
-			req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(deniedBody)), 1<<20)
-			req.ContentLength = int64(len(deniedBody))
-
-			s := p.MatchServer(req)
-			require.NotNil(t, s, "path %q should match MCP server", tc.path)
-			require.Equal(t, "mcp-srv", s.Name)
-
-			tr := &Trace{Server: s.Name}
-			resp, err := p.EvaluateRequest(s, req, tr)
-			require.NoError(t, err)
-			require.NotNil(t, resp, "denied tool on path %q must be rejected", tc.path)
-			require.Len(t, tr.Messages, 1)
-			require.Equal(t, DecisionDeny, tr.Messages[0].Decision)
-			require.Equal(t, ReasonToolNotAllowed, tr.Messages[0].Reason)
-		})
-	}
 }

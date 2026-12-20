@@ -140,11 +140,6 @@ func (g *Guard) match(ip netip.Addr) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
-// Enabled reports whether the guard has any configured deny prefixes.
-func (g *Guard) Enabled() bool {
-	return g != nil && len(g.prefixes) > 0
-}
-
 // CheckAddr returns a *DenyError if addr is unspecified or falls inside any
 // configured deny prefix. Any IPv6 zone is ignored and 4-in-6 mapped addresses
 // are unmapped before matching.

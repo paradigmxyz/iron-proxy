@@ -589,3 +589,36 @@ func TestSendResponseBody_UncappedDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bigBody, srv.lastRespProto.GetResponse().GetBody())
 }
+
+func TestSendResponseBody_OversizeFailsClosed(t *testing.T) {
+	srv := &fakeServer{respAction: transformv1.TransformAction_TRANSFORM_ACTION_CONTINUE}
+	addr := startFakeServer(t, srv)
+	gt := newTestTransform(t, "test", addr, false, true)
+
+	cases := []struct {
+		name string
+		body io.ReadCloser
+	}{
+		{
+			name: "exceeds grpc response cap",
+			body: transform.NewBufferedBody(io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), maxGRPCResponseBodyBytes+1))), 0),
+		},
+		{
+			name: "truncated by BufferedBody cap",
+			body: transform.NewBufferedBody(io.NopCloser(bytes.NewReader([]byte("abcdef"))), 3),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest("GET", "https://example.com/", nil)
+			resp := &http.Response{
+				StatusCode: 200,
+				Header:     make(http.Header),
+				Body:       tc.body,
+			}
+			_, err := gt.TransformResponse(context.Background(), testContext(), req, resp)
+			require.Error(t, err)
+		})
+	}
+}

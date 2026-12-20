@@ -316,9 +316,15 @@ func httpResponseToProto(resp *http.Response, sendBody bool) (*transformv1.HttpR
 	}
 
 	if sendBody && resp.Body != nil {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxGRPCResponseBodyBytes))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxGRPCResponseBodyBytes+1))
 		if err != nil {
 			return nil, err
+		}
+		if int64(len(body)) > maxGRPCResponseBodyBytes {
+			return nil, fmt.Errorf("response body exceeds maximum size of %d bytes", maxGRPCResponseBodyBytes)
+		}
+		if bb, ok := resp.Body.(*transform.BufferedBody); ok && bb.Truncated() {
+			return nil, fmt.Errorf("response body truncated at proxy body limit")
 		}
 		pb.Body = body
 	}

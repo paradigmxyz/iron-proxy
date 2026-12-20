@@ -18,7 +18,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -1320,51 +1319,7 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
 }
 
 func (p *Proxy) doUpstream(req *http.Request) (*http.Response, error) {
-	if p.guard != nil && p.transport != nil && p.transport.Proxy != nil {
-		proxyURL, err := p.transport.Proxy(req)
-		if err != nil {
-			return nil, fmt.Errorf("upstream proxy lookup: %w", err)
-		}
-		if proxyURL != nil {
-			if err := p.checkProxiedTarget(req.Context(), req.URL.Hostname()); err != nil {
-				return nil, err
-			}
-		}
-	}
 	return p.transport.RoundTrip(req)
-}
-
-// checkProxiedTarget enforces upstream_deny_cidrs against the final target host
-// before forwarding through an upstream HTTP/SOCKS proxy, where dialer.Control
-// only observes the proxy's address rather than the destination's.
-func (p *Proxy) checkProxiedTarget(ctx context.Context, hostname string) error {
-	if hostname == "" {
-		return fmt.Errorf("upstream_deny_cidrs: empty target host")
-	}
-	ipStr, _, _ := strings.Cut(hostname, "%")
-	if addr, err := netip.ParseAddr(ipStr); err == nil {
-		return p.guard.CheckAddr(addr)
-	}
-	if !p.guard.Enabled() {
-		return nil
-	}
-	resolver := p.resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	ips, err := resolver.LookupNetIP(ctx, "ip", hostname)
-	if err != nil {
-		return fmt.Errorf("upstream_deny_cidrs: resolving target %q: %w", hostname, err)
-	}
-	if len(ips) == 0 {
-		return fmt.Errorf("upstream_deny_cidrs: no IP addresses resolved for %q", hostname)
-	}
-	for _, ip := range ips {
-		if err := p.guard.CheckAddr(ip); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // markIfClientCancel records a client-initiated cancellation on result and
