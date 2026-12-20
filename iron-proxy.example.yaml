@@ -381,6 +381,34 @@ transforms:
   #     header: x-serverless-authorization
   #     rules:
   #       - host: "my-service-abc123-uc.a.run.app"
+  #
+  # SPIFFE JWT-SVID injection via the local SPIRE agent's Delegated Identity API.
+  # Maps each inbound connection's source IP to a single Running Kubernetes pod,
+  # fetches a short-lived JWT-SVID scoped to the matching route's audience, and
+  # injects it as a header so the workload never holds its own SVID. Any
+  # client-supplied copy of the header is stripped on every request.
+  # Requires MITM mode and listing iron-proxy in SPIRE's authorized_delegates.
+  # - name: spiffe_jwt_svid
+  #   config:
+  #     admin_socket: "/run/spire-admin/admin.sock"
+  #     # Optional. Defaults to X-SPIFFE-JWT-SVID.
+  #     header: "X-SPIFFE-JWT-SVID"
+  #     trust_domain: "cluster.local"
+  #     id_prefix: "/workload/"
+  #     # Optional: "enforce" (default, reject unidentified requests) or "observe"
+  #     # (annotate and continue without the header for staged rollouts).
+  #     mode: "enforce"
+  #     # Optional: bounded wait (0..15s) while a newly created pod's SPIRE entry
+  #     # propagates to the local agent (retries on PermissionDenied only).
+  #     wait: 6s
+  #     kubernetes:
+  #       namespaces: ["sandboxes"]
+  #       label_selector: "app.kubernetes.io/part-of=sandboxes"
+  #       cache_ttl: 2s
+  #     routes:
+  #       - audience: "mcp-gateway"
+  #         rules:
+  #           - host: "mcp.internal"
 
   # OAuth2 token injection. Mints short-lived OAuth2 access tokens and sets
   # Authorization: Bearer on matching requests. Each entry under tokens names
