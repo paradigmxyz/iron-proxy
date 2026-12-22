@@ -361,6 +361,118 @@ func TestTransformRequestURIPathEscaping(t *testing.T) {
 	}
 }
 
+func TestTransformRequestPresignedURL(t *testing.T) {
+	creds := aws.Credentials{AccessKeyID: "AKIAEXAMPLE", SecretAccessKey: "example-secret"}
+	placeholder := aws.Credentials{AccessKeyID: "AKIAPLACEHOLDER", SecretAccessKey: "placeholder", SessionToken: "placeholder/token+="}
+	a := buildTransformWith(t, minimalYAML, mapBuilder(map[string]secrets.Source{
+		"AWS_ACCESS_KEY_ID":     &staticSource{name: "access", value: creds.AccessKeyID},
+		"AWS_SECRET_ACCESS_KEY": &staticSource{name: "secret", value: creds.SecretAccessKey},
+	}))
+	when := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	a.now = func() time.Time { return when }
+
+	cases := []struct {
+		name, method, service, url, presignQuery, body string
+	}{
+		{
+			name:         "s3 get",
+			method:       http.MethodGet,
+			service:      "s3",
+			url:          "https://bucket.s3.us-east-1.amazonaws.com/images/hero%402x.png",
+			presignQuery: "X-Amz-Expires=900",
+		},
+		{
+			name:         "s3 get keeps the other params",
+			method:       http.MethodGet,
+			service:      "s3",
+			url:          "https://bucket.s3.us-east-1.amazonaws.com/key?response-content-type=text%2Fplain&versionId=a%2Bb&x-id=GetObject",
+			presignQuery: "X-Amz-Expires=900",
+		},
+		{
+			name:         "s3 put with the payload hash in the query",
+			method:       http.MethodPut,
+			service:      "s3",
+			url:          "https://bucket.s3.us-east-1.amazonaws.com/key?partNumber=1&uploadId=abc",
+			presignQuery: "X-Amz-Expires=900&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD",
+			body:         "hello",
+		},
+		{
+			name:         "sts",
+			method:       http.MethodGet,
+			service:      "sts",
+			url:          "https://sts.us-east-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15",
+			presignQuery: "X-Amz-Expires=60",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s3Options := func(o *v4.SignerOptions) { o.DisableURIPathEscaping = tc.service == "s3" }
+
+			sep := "?"
+			if strings.Contains(tc.url, "?") {
+				sep = "&"
+			}
+			toPresign, err := http.NewRequest(tc.method, tc.url+sep+tc.presignQuery, nil)
+			require.NoError(t, err)
+			signedURL, _, err := v4.NewSigner().PresignHTTP(context.Background(), placeholder, toPresign,
+				unsignedPayload, tc.service, "us-east-1", when.Add(-time.Minute), s3Options)
+			require.NoError(t, err)
+			require.Contains(t, signedURL, "X-Amz-Security-Token=", "test sanity check: inbound carries a placeholder token")
+
+			req, err := http.NewRequest(tc.method, signedURL, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			req.Body = transform.NewBufferedBody(req.Body, 1<<20)
+
+			res, err := a.TransformRequest(context.Background(), newContext(), req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+			require.Equal(t, tc.url, req.URL.String(), "only the query signature must be removed")
+
+			// The outcome must be what signing the bare URL with the real
+			// credentials gives.
+			hash := sha256Hex([]byte(tc.body))
+			expected, err := http.NewRequest(tc.method, tc.url, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			expected.Header.Set("X-Amz-Content-Sha256", hash)
+			require.NoError(t, v4.NewSigner().SignHTTP(context.Background(), creds, expected,
+				hash, tc.service, "us-east-1", when, s3Options))
+			require.Equal(t, expected.Header, req.Header)
+		})
+	}
+
+	t.Run("header-signed request keeps its query", func(t *testing.T) {
+		rawURL := "https://bucket.s3.us-east-1.amazonaws.com/key?X-Amz-Date=20250101T000000Z&X-Amz-Expires=900&x=1"
+		req := signedRequest(t, http.MethodGet, rawURL, "us-east-1", "s3", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Equal(t, rawURL, req.URL.String())
+	})
+}
+
+func TestStripInboundSignatureQuery(t *testing.T) {
+	const sig = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20250102%2Fus-east-1%2Fs3%2Faws4_request" +
+		"&X-Amz-Date=20250102T030405Z&X-Amz-Expires=900&X-Amz-Security-Token=tok&X-Amz-SignedHeaders=host&X-Amz-Signature=abc"
+	cases := []struct {
+		name, query, want string
+	}{
+		{"signature only", sig, ""},
+		{"order and encoding are kept", "z=a+b&" + sig + "&a=%2f%7E&flag&a=1&empty=", "z=a+b&a=%2f%7E&flag&a=1&empty="},
+		{"names in another case", "x-amz-signature=abc&x=1&X-AMZ-DATE=20250102T030405Z", "x=1"},
+		{"percent-encoded name", "X-Amz%2DSignature=abc&x=1", "x=1"},
+		{"repeated param", "X-Amz-Signature=abc&x=1&X-Amz-Signature=def", "x=1"},
+		{"other x-amz params are kept", "x-amz-checksum-mode=ENABLED&" + sig + "&X-Amz-Meta-Date=1", "x-amz-checksum-mode=ENABLED&X-Amz-Meta-Date=1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, "https://bucket.s3.us-east-1.amazonaws.com/key?"+tc.query, nil)
+			require.NoError(t, err)
+			stripInboundSignatureQuery(req)
+			require.Equal(t, tc.want, req.URL.RawQuery)
+		})
+	}
+}
+
 func TestTransformRequest(t *testing.T) {
 	srcs := map[string]secrets.Source{
 		"AWS_ACCESS_KEY_ID":     &staticSource{name: "access", value: "AKIAEXAMPLE"},

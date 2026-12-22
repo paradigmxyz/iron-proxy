@@ -34,6 +34,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/textproto"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -282,7 +284,11 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 	}
 
 	// Strip the inbound placeholder signature so SignHTTP produces a fresh,
-	// untainted signature using only the headers we want signed.
+	// untainted signature using only the headers we want signed. Without an
+	// Authorization header the signature came from the query (a pre-signed URL).
+	if req.Header.Get("Authorization") == "" {
+		stripInboundSignatureQuery(req)
+	}
 	stripInboundSignatureHeaders(req)
 	// Hop-by-hop headers never reach the upstream (the outbound transport
 	// drops them), so signing them would produce a signature the upstream
@@ -378,6 +384,42 @@ func stripInboundSignatureHeaders(req *http.Request) {
 	req.Header.Del("X-Amz-Date")
 	req.Header.Del("X-Amz-Security-Token")
 	req.Header.Del("X-Amz-Content-Sha256")
+}
+
+// signatureQueryParams are the query params that carry the signature of a
+// pre-signed URL. X-Amz-Content-Sha256 is included because some SDKs put the
+// payload hash there, and the re-signed request sends its own as a header.
+var signatureQueryParams = []string{
+	"X-Amz-Algorithm",
+	"X-Amz-Content-Sha256",
+	"X-Amz-Credential",
+	"X-Amz-Date",
+	"X-Amz-Expires",
+	"X-Amz-Security-Token",
+	"X-Amz-Signature",
+	"X-Amz-SignedHeaders",
+}
+
+// stripInboundSignatureQuery removes the placeholder signature of a pre-signed
+// URL. The request is re-signed in the Authorization header, and S3 refuses a
+// request that carries both ("Only one auth mechanism allowed"). The other
+// params keep their order and encoding.
+//
+// X-Amz-Expires is not enforced: the placeholder signature is never verified,
+// so the client could set any expiry it likes.
+func stripInboundSignatureQuery(req *http.Request) {
+	params := strings.Split(req.URL.RawQuery, "&")
+	params = slices.DeleteFunc(params, func(param string) bool {
+		rawName, _, _ := strings.Cut(param, "=")
+		name, err := url.QueryUnescape(rawName)
+		if err != nil {
+			return false // not a valid name, so not one of ours
+		}
+		return slices.ContainsFunc(signatureQueryParams, func(p string) bool {
+			return strings.EqualFold(p, name)
+		})
+	})
+	req.URL.RawQuery = strings.Join(params, "&")
 }
 
 // hopByHopHeaders are the RFC 9110 section 7.6.1 connection-specific headers,
