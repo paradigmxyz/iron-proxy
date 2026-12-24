@@ -41,6 +41,10 @@ func New(cfg config.DNS, resolver Resolver, logger *slog.Logger) (*Server, error
 
 	records := make(map[string]config.DNSRecord, len(cfg.Records))
 	for _, r := range cfg.Records {
+		// A target that cannot be encoded would leave every query for the name unanswered.
+		if _, ok := dns.IsDomainName(r.Value); r.Type == "CNAME" && !ok {
+			return nil, fmt.Errorf("invalid CNAME value for %q: %q", r.Name, r.Value)
+		}
 		key := dns.Fqdn(strings.ToLower(r.Name))
 		records[key] = r
 	}
@@ -78,7 +82,11 @@ func (s *Server) handleQuery(w dns.ResponseWriter, r *dns.Msg) {
 	msg.SetReply(r)
 	msg.Authoritative = true
 
-	for _, q := range r.Question {
+	for _, question := range r.Question {
+		q, done := s.followCNAME(msg, question)
+		if done {
+			continue
+		}
 		name := strings.ToLower(q.Name)
 
 		if rr, ok := s.staticRecord(q, name); ok {
@@ -98,7 +106,38 @@ func (s *Server) handleQuery(w dns.ResponseWriter, r *dns.Msg) {
 	}
 }
 
-// staticRecord returns a DNS resource record if a static entry matches the
+// followCNAME appends the chain of static CNAME records that starts at q.Name
+// and returns the question to resolve at the end of it (RFC 1034 section 3.6.2).
+// done is true when nothing is left to resolve: the query asked for the CNAME
+// itself, or the chain loops.
+func (s *Server) followCNAME(msg *dns.Msg, q dns.Question) (_ dns.Question, done bool) {
+	seen := make(map[string]bool)
+	for {
+		name := strings.ToLower(q.Name)
+		rec, ok := s.records[name]
+		if !ok || rec.Type != "CNAME" {
+			return q, false
+		}
+		if seen[name] {
+			s.logger.Warn("dns static CNAME loop", slog.String("name", name))
+			return q, true
+		}
+		seen[name] = true
+
+		target := dns.Fqdn(rec.Value)
+		msg.Answer = append(msg.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
+			Target: target,
+		})
+		s.logger.Debug("dns static", slog.String("name", name))
+		if q.Qtype == dns.TypeCNAME {
+			return q, true
+		}
+		q.Name = target
+	}
+}
+
+// staticRecord returns a DNS resource record if a static A entry matches the
 // query name and type. Returns nil, false if no match.
 func (s *Server) staticRecord(q dns.Question, name string) (dns.RR, bool) {
 	rec, ok := s.records[name]
@@ -115,11 +154,6 @@ func (s *Server) staticRecord(q dns.Question, name string) (dns.RR, bool) {
 		return &dns.A{
 			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 			A:   ip.To4(),
-		}, true
-	case rec.Type == "CNAME" && q.Qtype == dns.TypeCNAME:
-		return &dns.CNAME{
-			Hdr:    dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
-			Target: dns.Fqdn(rec.Value),
 		}, true
 	default:
 		return nil, false
