@@ -640,3 +640,109 @@ tls:
 		}
 	})
 }
+
+func TestLoad_UDP(t *testing.T) {
+	base := `
+dns:
+  proxy_ip: "10.0.0.1"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+`
+	t.Run("off by default with limits defaulted", func(t *testing.T) {
+		cfg, err := Load(strings.NewReader(base))
+		require.NoError(t, err)
+		require.False(t, cfg.Proxy.UDP.Enabled)
+		require.Equal(t, DefaultUDPMaxAssociationsPerClient, cfg.Proxy.UDP.MaxAssociationsPerClient)
+		require.Equal(t, DefaultUDPMaxDatagramBytes, cfg.Proxy.UDP.MaxDatagramBytes)
+		require.Equal(t, DefaultUDPIdleTimeout, time.Duration(cfg.Proxy.UDP.IdleTimeout))
+	})
+
+	t.Run("ports and limits parsed", func(t *testing.T) {
+		cfg, err := Load(strings.NewReader(base + `
+proxy:
+  tunnel_listen: ":8080"
+  udp:
+    enabled: true
+    ports: [3478, "50000-50100"]
+    max_associations_per_client: 2
+    max_datagram_bytes: 1200
+    idle_timeout: "30s"
+`))
+		require.NoError(t, err)
+		require.Equal(t, []PortRange{{First: 3478, Last: 3478}, {First: 50000, Last: 50100}}, cfg.Proxy.UDP.Ports)
+		require.Equal(t, 2, cfg.Proxy.UDP.MaxAssociationsPerClient)
+		require.Equal(t, 1200, cfg.Proxy.UDP.MaxDatagramBytes)
+		require.Equal(t, 30*time.Second, time.Duration(cfg.Proxy.UDP.IdleTimeout))
+	})
+
+	tests := []struct {
+		name    string
+		proxy   string
+		tenancy bool
+		wantErr string
+	}{
+		{
+			name:    "requires tunnel listener",
+			proxy:   "udp: {enabled: true, ports: [3478]}",
+			wantErr: "proxy.udp requires proxy.tunnel_listen",
+		},
+		{
+			name:    "requires ports",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true}",
+			wantErr: "proxy.udp.ports is required",
+		},
+		{
+			name:    "refused with tenancy",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [3478]}",
+			tenancy: true,
+			wantErr: "proxy.udp cannot be used with tenancy",
+		},
+		{
+			name:    "port zero",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [0]}",
+			wantErr: "must be 1 to 65535",
+		},
+		{
+			name:    "port above range",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [70000]}",
+			wantErr: "must be 1 to 65535",
+		},
+		{
+			name:    "inverted range",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [\"5000-4000\"]}",
+			wantErr: "last port is below first port",
+		},
+		{
+			name:    "datagram cap above UDP limit",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [3478], max_datagram_bytes: 70000}",
+			wantErr: "proxy.udp.max_datagram_bytes must be 1 to 65507",
+		},
+		{
+			name:    "negative association cap",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [3478], max_associations_per_client: -1}",
+			wantErr: "proxy.udp.max_associations_per_client must be positive",
+		},
+		{
+			name:    "negative idle timeout",
+			proxy:   "tunnel_listen: \":8080\"\n  udp: {enabled: true, ports: [3478], idle_timeout: \"-1s\"}",
+			wantErr: "proxy.udp.idle_timeout must be positive",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := base + "proxy:\n  " + tc.proxy + "\n"
+			if tc.tenancy {
+				doc += `
+tenancy:
+  enabled: true
+  token: {issuer: "iss", audience: "aud"}
+  config: {url: "https://cp.example.com/config"}
+`
+			}
+			_, err := Load(strings.NewReader(doc))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
