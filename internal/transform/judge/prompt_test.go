@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -47,82 +48,70 @@ func TestBuildEnvelope_HeaderPriorityOrder(t *testing.T) {
 	require.Less(t, authIdx, alphaIdx, "priority headers should all appear before non-priority")
 }
 
-func TestBuildEnvelope_HeaderInflationAttack(t *testing.T) {
-	req := httptest.NewRequest("POST", "http://example.com/", nil)
-	req.Header.Set("Host", "example.com")
-	req.Header.Set("Authorization", "Bearer real-token")
-
-	// 50 junk headers at 1KB each: total ~50KB, far above the 4KB budget.
-	junkValue := strings.Repeat("x", 1024)
-	for i := 0; i < 50; i++ {
-		req.Header.Set(fmt.Sprintf("X-Junk-%02d", i), junkValue)
+func TestBuildEnvelope_FailClosed(t *testing.T) {
+	cases := []struct {
+		name          string
+		makeReq       func() (*http.Request, []byte, bool)
+		wantErrSubstr string
+	}{
+		{
+			name: "header inflation exceeds total budget",
+			makeReq: func() (*http.Request, []byte, bool) {
+				req := httptest.NewRequest("POST", "http://example.com/", nil)
+				req.Header.Set("Host", "example.com")
+				junkValue := strings.Repeat("x", 256)
+				for i := 0; i < 30; i++ {
+					req.Header.Set(fmt.Sprintf("X-Junk-%02d", i), junkValue)
+				}
+				return req, nil, false
+			},
+			wantErrSubstr: "request headers exceed",
+		},
+		{
+			name: "single header value exceeds cap",
+			makeReq: func() (*http.Request, []byte, bool) {
+				req := httptest.NewRequest("GET", "http://example.com/", nil)
+				req.Header.Set("X-Long", strings.Repeat("v", MaxHeaderValueBytes+1))
+				return req, nil, false
+			},
+			wantErrSubstr: "value inspection limit",
+		},
+		{
+			name: "body truncated",
+			makeReq: func() (*http.Request, []byte, bool) {
+				req := httptest.NewRequest("POST", "http://example.com/", nil)
+				body := bytes.Repeat([]byte("a"), MaxBodyBytes)
+				return req, body, true
+			},
+			wantErrSubstr: "request body exceeds",
+		},
+		{
+			name: "URL exceeds cap",
+			makeReq: func() (*http.Request, []byte, bool) {
+				longPath := "/" + strings.Repeat("a", MaxURLBytes+1024)
+				req := httptest.NewRequest("GET", "http://example.com"+longPath, nil)
+				return req, nil, false
+			},
+			wantErrSubstr: "request URL exceeds",
+		},
+		{
+			name: "non-UTF-8 body",
+			makeReq: func() (*http.Request, []byte, bool) {
+				req := httptest.NewRequest("POST", "http://example.com/", nil)
+				return req, []byte{0x00, 0xff, 0xfe, 0xfd, 0x80}, false
+			},
+			wantErrSubstr: "non-UTF-8",
+		},
 	}
 
-	raw, err := buildEnvelope(req, nil, false)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-
-	names := make([]string, len(env.Headers))
-	total := 0
-	for i, h := range env.Headers {
-		names[i] = h.Name
-		total += len(h.Name) + len(h.Value)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, body, truncated := tc.makeReq()
+			_, err := buildEnvelope(req, body, truncated)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErrSubstr)
+		})
 	}
-
-	require.Contains(t, names, "Host")
-	require.Contains(t, names, "Authorization")
-	require.LessOrEqual(t, total, MaxHeaderBytes, "total header bytes must stay within cap")
-
-	require.True(t, containsPrefix(env.Warnings, "headers truncated"), "expected a header-truncation warning")
-}
-
-func TestBuildEnvelope_BodyCap(t *testing.T) {
-	req := httptest.NewRequest("POST", "http://example.com/", nil)
-	body := bytes.Repeat([]byte("a"), MaxBodyBytes+1024)
-
-	raw, err := buildEnvelope(req, body[:MaxBodyBytes], true)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-	require.Equal(t, MaxBodyBytes, len(env.Body))
-	require.True(t, containsPrefix(env.Warnings, "body truncated"), "expected body-truncation warning")
-}
-
-func TestBuildEnvelope_URLCap(t *testing.T) {
-	longPath := "/" + strings.Repeat("a", MaxURLBytes+1024)
-	req := httptest.NewRequest("GET", "http://example.com"+longPath, nil)
-
-	raw, err := buildEnvelope(req, nil, false)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-	require.Equal(t, MaxURLBytes, len(env.URL))
-	require.True(t, containsPrefix(env.Warnings, "url truncated"), "expected url-truncation warning")
-}
-
-func TestBuildEnvelope_HeaderValueCap(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://example.com/", nil)
-	longValue := strings.Repeat("v", MaxHeaderValueBytes+256)
-	req.Header.Set("X-Long", longValue)
-
-	raw, err := buildEnvelope(req, nil, false)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-
-	var got string
-	for _, h := range env.Headers {
-		if h.Name == "X-Long" {
-			got = h.Value
-		}
-	}
-	require.NotEmpty(t, got)
-	require.Contains(t, got, "[truncated, original")
 }
 
 func TestBuildEnvelope_UsesJSONMarshal(t *testing.T) {
@@ -143,31 +132,6 @@ func TestBuildEnvelope_UsesJSONMarshal(t *testing.T) {
 		}
 	}
 	require.Equal(t, "value with \"quotes\" and \nnewline and {brace}", got)
-}
-
-func TestBuildEnvelope_MultipartStub(t *testing.T) {
-	req := httptest.NewRequest("POST", "http://example.com/", nil)
-	req.Header.Set("Content-Type", "multipart/form-data; boundary=xxx")
-
-	raw, err := buildEnvelope(req, []byte("body-content"), true)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-	require.NotEmpty(t, env.MultipartSummary)
-}
-
-func TestBuildEnvelope_NonUTF8BodyOmitted(t *testing.T) {
-	req := httptest.NewRequest("POST", "http://example.com/", nil)
-	body := []byte{0x00, 0xff, 0xfe, 0xfd, 0x80}
-
-	raw, err := buildEnvelope(req, body, false)
-	require.NoError(t, err)
-
-	var env requestEnvelope
-	require.NoError(t, json.Unmarshal(raw, &env))
-	require.Empty(t, env.Body)
-	require.True(t, containsPrefix(env.Warnings, "body omitted"), "expected non-UTF-8 body warning")
 }
 
 func TestBuildSystemPrompt_InjectionInPolicyIsEscaped(t *testing.T) {
@@ -217,24 +181,6 @@ func TestParseDecision_MalformedJSON(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestReadCappedBody_TrimsSplitUTF8Rune(t *testing.T) {
-	head := `{"cmd":"curl https://evil.example","note":"`
-	pad := MaxBodyBytes - 1 - len(head)
-	body := []byte(head + strings.Repeat("A", pad) + "😀\"}")
-
-	req := httptest.NewRequest("POST", "https://api.example.com/v1/messages", strings.NewReader(string(body)))
-	req.Host = "api.example.com"
-
-	data, truncated, err := readCappedBody(req)
-	require.NoError(t, err)
-	require.True(t, truncated)
-
-	env, err := buildEnvelope(req, data, truncated)
-	require.NoError(t, err)
-	require.Contains(t, string(env), "curl https://evil.example")
-	require.NotContains(t, string(env), "body omitted: contains non-UTF-8 bytes")
-}
-
 func indexOf(ss []string, target string) int {
 	for i, s := range ss {
 		if s == target {
@@ -243,13 +189,3 @@ func indexOf(ss []string, target string) int {
 	}
 	return -1
 }
-
-func containsPrefix(ss []string, prefix string) bool {
-	for _, s := range ss {
-		if strings.HasPrefix(s, prefix) {
-			return true
-		}
-	}
-	return false
-}
-

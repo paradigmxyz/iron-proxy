@@ -470,33 +470,33 @@ func TestWrapResponseBodySSEBatchAndFraming(t *testing.T) {
 		wantAuditLen int
 	}{
 		{
-			name:        "SSE batch tools/list response filtered",
-			contentType: "text/event-stream",
-			body:        "event: message\ndata: [{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}]\n\n",
+			name:         "SSE batch tools/list response filtered",
+			contentType:  "text/event-stream",
+			body:         "event: message\ndata: [{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}]\n\n",
 			wantContains: []string{"search_repositories"},
 			wantAbsent:   []string{"hidden"},
 			wantAuditLen: 1,
 		},
 		{
-			name:        "SSE bare CR line terminators filtered",
-			contentType: "text/event-stream",
-			body:        "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\r\r",
+			name:         "SSE bare CR line terminators filtered",
+			contentType:  "text/event-stream",
+			body:         "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\r\rdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\r\r",
 			wantContains: []string{"search_repositories"},
 			wantAbsent:   []string{"hidden"},
 			wantAuditLen: 2,
 		},
 		{
-			name:        "SSE leading UTF-8 BOM filtered",
-			contentType: "text/event-stream",
-			body:        "\xef\xbb\xbfdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\n\n",
+			name:         "SSE leading UTF-8 BOM filtered",
+			contentType:  "text/event-stream",
+			body:         "\xef\xbb\xbfdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\n\n",
 			wantContains: []string{"search_repositories"},
 			wantAbsent:   []string{"hidden"},
 			wantAuditLen: 1,
 		},
 		{
-			name:        "JSON leading UTF-8 BOM filtered",
-			contentType: "application/json",
-			body:        "\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}",
+			name:         "JSON leading UTF-8 BOM filtered",
+			contentType:  "application/json",
+			body:         "\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}",
 			wantContains: []string{"search_repositories"},
 			wantAbsent:   []string{"hidden"},
 			wantAuditLen: 1,
@@ -531,4 +531,36 @@ func TestCanonicalIDKeyPreservesLargeIntegerPrecision(t *testing.T) {
 	require.True(t, tr.isToolsListResponse(json.RawMessage(`9007199254740992`)))
 	require.False(t, tr.isToolsListResponse(json.RawMessage(`9007199254740993`)),
 		"2^53 and 2^53+1 must not collide in tools/list correlation")
+}
+
+func TestWrapResponseBodyOversizeJSONFailsClosed(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	t.Run("exceeds maxMCPResponseBytes", func(t *testing.T) {
+		tr := &Trace{Server: s.Name}
+		oversize := io.NopCloser(io.LimitReader(zeroReader{}, maxMCPResponseBytes+10))
+		wrapped, err := p.WrapResponseBody(s, "application/json", oversize, tr)
+		require.Error(t, err)
+		require.Nil(t, wrapped)
+		require.Contains(t, err.Error(), "exceeds limit")
+	})
+
+	t.Run("truncated BufferedBody", func(t *testing.T) {
+		tr := &Trace{Server: s.Name}
+		bb := transform.NewBufferedBody(io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)), 10)
+		wrapped, err := p.WrapResponseBody(s, "application/json", bb, tr)
+		require.Error(t, err)
+		require.Nil(t, wrapped)
+		require.Contains(t, err.Error(), "truncated")
+	})
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
 }

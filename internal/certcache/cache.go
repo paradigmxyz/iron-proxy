@@ -14,11 +14,18 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 )
+
+type inflightCert struct {
+	done chan struct{}
+	cert *tls.Certificate
+	err  error
+}
 
 // Cache generates and caches per-domain TLS leaf certificates signed by a CA.
 type Cache struct {
@@ -26,8 +33,10 @@ type Cache struct {
 	caKey      crypto.Signer
 	leafExpiry time.Duration
 
-	mu    sync.Mutex // protects against concurrent generate for the same domain
-	cache *expirable.LRU[string, *tls.Certificate]
+	mu       sync.Mutex
+	cache    *expirable.LRU[string, *tls.Certificate]
+	inflight map[string]*inflightCert
+	mintSem  chan struct{}
 }
 
 // New creates a Cache that loads the CA certificate and key from the given paths.
@@ -53,37 +62,66 @@ func NewFromCA(caCert *x509.Certificate, caKey crypto.Signer, maxSize int, leafE
 
 	cache := expirable.NewLRU[string, *tls.Certificate](maxSize, nil, leafExpiry)
 
+	maxConcurrentMints := max(4, runtime.GOMAXPROCS(0))
 	return &Cache{
 		caCert:     caCert,
 		caKey:      caKey,
 		leafExpiry: leafExpiry,
 		cache:      cache,
+		inflight:   make(map[string]*inflightCert),
+		mintSem:    make(chan struct{}, maxConcurrentMints),
 	}, nil
 }
 
 // GetOrCreate returns a cached TLS certificate for the domain, or generates
-// and caches a new one. Safe for concurrent use.
+// and caches a new one. Safe for concurrent use; key generation and CA signing
+// run without holding the cache mutex, while concurrent misses for the same
+// domain share a single in-flight generation.
 func (c *Cache) GetOrCreate(domain string) (*tls.Certificate, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if cert, ok := c.cache.Get(domain); ok {
 		// The LRU expiry uses Go's monotonic clock, which does not advance while
 		// the host is suspended. Certificate validity uses wall time, so reject a
 		// cached leaf that has expired even when its LRU entry is still alive.
 		if cert.Leaf != nil && time.Now().Before(cert.Leaf.NotAfter) {
+			c.mu.Unlock()
 			return cert, nil
 		}
 		c.cache.Remove(domain)
 	}
 
-	cert, err := c.generate(domain)
-	if err != nil {
-		return nil, fmt.Errorf("generating cert for %s: %w", domain, err)
+	if call, ok := c.inflight[domain]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.cert, call.err
 	}
 
-	c.cache.Add(domain, cert)
-	return cert, nil
+	call := &inflightCert{done: make(chan struct{})}
+	c.inflight[domain] = call
+	c.mu.Unlock()
+
+	if c.mintSem != nil {
+		c.mintSem <- struct{}{}
+	}
+	cert, err := c.generate(domain)
+	if c.mintSem != nil {
+		<-c.mintSem
+	}
+	if err != nil {
+		err = fmt.Errorf("generating cert for %s: %w", domain, err)
+	}
+
+	c.mu.Lock()
+	if err == nil {
+		c.cache.Add(domain, cert)
+	}
+	delete(c.inflight, domain)
+	call.cert = cert
+	call.err = err
+	close(call.done)
+	c.mu.Unlock()
+
+	return cert, err
 }
 
 // Len returns the number of cached certificates.

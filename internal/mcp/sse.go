@@ -3,7 +3,17 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
+)
+
+const (
+	// maxSSELineBytes bounds a single SSE line (including its terminator) so a
+	// newline-less upstream stream cannot exhaust memory.
+	maxSSELineBytes = 1 << 20 // 1 MiB
+
+	// maxSSEEventBytes bounds a single SSE event across all of its lines.
+	maxSSEEventBytes = 4 << 20 // 4 MiB
 )
 
 // sseEvent is one parsed SSE event. Lines other than data:/event:/id:/retry:
@@ -40,6 +50,7 @@ func stripLeadingBOM(r *bufio.Reader) {
 
 // readSSELine reads a single line terminated by CRLF, LF, or bare CR per the
 // WHATWG SSE grammar. Returns the raw line bytes (including its terminator).
+// Returns an error if the line exceeds maxSSELineBytes.
 func readSSELine(r *bufio.Reader) ([]byte, error) {
 	var line []byte
 	for {
@@ -49,6 +60,9 @@ func readSSELine(r *bufio.Reader) ([]byte, error) {
 		}
 		line = append(line, b)
 		if b == '\n' {
+			if len(line) > maxSSELineBytes {
+				return nil, fmt.Errorf("mcp: sse line exceeds limit of %d bytes", maxSSELineBytes)
+			}
 			return line, nil
 		}
 		if b == '\r' {
@@ -56,7 +70,13 @@ func readSSELine(r *bufio.Reader) ([]byte, error) {
 				_, _ = r.ReadByte() // consume the peeked '\n'
 				line = append(line, '\n')
 			}
+			if len(line) > maxSSELineBytes {
+				return nil, fmt.Errorf("mcp: sse line exceeds limit of %d bytes", maxSSELineBytes)
+			}
 			return line, nil
+		}
+		if len(line) > maxSSELineBytes {
+			return nil, fmt.Errorf("mcp: sse line exceeds limit of %d bytes", maxSSELineBytes)
 		}
 	}
 }
@@ -71,6 +91,9 @@ func readSSEEvent(r *bufio.Reader) (*sseEvent, error) {
 	for {
 		line, err := readSSELine(r)
 		if len(line) > 0 {
+			if raw.Len()+len(line) > maxSSEEventBytes {
+				return nil, fmt.Errorf("mcp: sse event exceeds limit of %d bytes", maxSSEEventBytes)
+			}
 			gotAny = true
 			raw.Write(line)
 		}

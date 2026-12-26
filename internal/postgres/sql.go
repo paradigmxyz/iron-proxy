@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	// The wasilibs package is a pure-Go (wazero-based) drop-in for pg_query_go's
@@ -129,12 +130,45 @@ func Classify(sql string) Op {
 	return op
 }
 
+// callParser invokes a wasilibs/go-pgquery entrypoint and converts any panic
+// (such as a wazero trap or wasm stack overflow on deeply nested SQL) into an
+// error so malformed or adversarial queries fail closed instead of crashing
+// the proxy process.
+func callParser[T any](fn func() (T, error)) (res T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			res = zero
+			err = fmt.Errorf("sql parser panicked: %v", r)
+		}
+	}()
+	return fn()
+}
+
+func parseSQL(sql string) (*pg_query.ParseResult, error) {
+	return callParser(func() (*pg_query.ParseResult, error) {
+		return pgparse.Parse(sql)
+	})
+}
+
+func scanSQL(sql string) (*pg_query.ScanResult, error) {
+	return callParser(func() (*pg_query.ScanResult, error) {
+		return pgparse.Scan(sql)
+	})
+}
+
+func parsePLpgSQLToJSON(sql string) (string, error) {
+	return callParser(func() (string, error) {
+		return pgparse.ParsePlPgSqlToJSON(sql)
+	})
+}
+
 func classifyUncached(sql string) Op {
 	if strings.TrimSpace(sql) == "" {
 		return Op{Kind: OpEmpty}
 	}
 
-	result, err := pgparse.Parse(sql)
+	result, err := parseSQL(sql)
 	if err != nil {
 		return Op{Kind: OpParseError}
 	}
@@ -254,13 +288,8 @@ func classifyRoutineDefinition(root *pg_query.Node, stmt *pg_query.CreateFunctio
 // classifyPLpgSQL parses a PL/pgSQL definition, recursively classifies every
 // static SQL statement and expression, and rejects dynamic execution. Dynamic
 // SQL cannot be resolved at Parse time, even when its current text is a literal.
-func classifyPLpgSQL(statementSQL string) (m mutations) {
-	defer func() {
-		if recover() != nil {
-			m = mutations{kind: OpUninspectableRoutine}
-		}
-	}()
-	parsed, err := pgparse.ParsePlPgSqlToJSON(statementSQL)
+func classifyPLpgSQL(statementSQL string) mutations {
+	parsed, err := parsePLpgSQLToJSON(statementSQL)
 	if err != nil {
 		return mutations{kind: OpUninspectableRoutine}
 	}
@@ -268,7 +297,7 @@ func classifyPLpgSQL(statementSQL string) (m mutations) {
 	if err := json.Unmarshal([]byte(parsed), &tree); err != nil {
 		return mutations{kind: OpUninspectableRoutine}
 	}
-	m = mutations{kind: OpOther}
+	m := mutations{kind: OpOther}
 	if !scanPLpgSQL(tree, &m) {
 		m.kind = OpUninspectableRoutine
 	}
@@ -349,7 +378,7 @@ func classifyPLpgSQLExpression(expr map[string]any) (Op, bool) {
 // ":=" or "=" token. Tokens inside parentheses or brackets (e.g. a
 // comparison inside a subscript) are skipped.
 func splitPLpgSQLAssignment(query string) (target, rhs string, ok bool) {
-	scanned, err := pgparse.Scan(query)
+	scanned, err := scanSQL(query)
 	if err != nil {
 		return "", "", false
 	}
@@ -383,7 +412,7 @@ func splitPLpgSQLAssignment(query string) (target, rhs string, ok bool) {
 // not a shape PostgreSQL would accept as an assignment target, so treating it
 // as one could diverge from the server's interpretation.
 func isAssignmentTarget(target string) bool {
-	result, err := pgparse.Parse("SELECT " + target)
+	result, err := parseSQL("SELECT " + target)
 	if err != nil || len(result.GetStmts()) != 1 {
 		return false
 	}

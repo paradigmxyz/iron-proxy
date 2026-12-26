@@ -6,13 +6,17 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,4 +431,131 @@ func TestGetOrCreate_Concurrent(t *testing.T) {
 
 	wg.Wait()
 	require.Equal(t, 5, c.Len())
+}
+
+type blockingSigner struct {
+	inner   crypto.Signer
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+	blockN  int32 // block only when calls == blockN
+}
+
+func (s *blockingSigner) Public() crypto.PublicKey { return s.inner.Public() }
+
+func (s *blockingSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	if s.calls.Add(1) == s.blockN {
+		close(s.started)
+		<-s.release
+	}
+	return s.inner.Sign(r, digest, opts)
+}
+
+func TestGetOrCreate_DoesNotBlockOtherDomainsOrCacheHitsDuringSigning(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+	signer := &blockingSigner{
+		inner:   caKey,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		blockN:  2, // 1st sign is warm-up for cached.example.com; 2nd sign blocks slow.example.com
+	}
+	c := newTestCache(t, caCert, signer, 10)
+
+	// Warm the cache with one domain.
+	cachedCert, err := c.GetOrCreate("cached.example.com")
+	require.NoError(t, err)
+
+	// Start two concurrent callers for slow.example.com; signing will block on the 2nd Sign call.
+	type res struct {
+		cert *tls.Certificate
+		err  error
+	}
+	slowCh1 := make(chan res, 1)
+	slowCh2 := make(chan res, 1)
+	go func() {
+		cert, err := c.GetOrCreate("slow.example.com")
+		slowCh1 <- res{cert: cert, err: err}
+	}()
+
+	// Wait until slow.example.com is actively inside CA signing.
+	<-signer.started
+
+	// Second caller for the same domain joins the in-flight generation.
+	go func() {
+		cert, err := c.GetOrCreate("slow.example.com")
+		slowCh2 <- res{cert: cert, err: err}
+	}()
+
+	// While slow.example.com is blocked in signing, a cache hit must succeed immediately.
+	hit, err := c.GetOrCreate("cached.example.com")
+	require.NoError(t, err)
+	require.Same(t, cachedCert, hit)
+
+	// And minting a different domain must also succeed concurrently without blocking on slow.example.com.
+	fast, err := c.GetOrCreate("fast.example.com")
+	require.NoError(t, err)
+	require.Equal(t, "fast.example.com", fast.Leaf.Subject.CommonName)
+
+	// Unblock slow.example.com and verify both callers received the same cert with a single Sign call.
+	close(signer.release)
+	r1 := <-slowCh1
+	r2 := <-slowCh2
+	require.NoError(t, r1.err)
+	require.NoError(t, r2.err)
+	require.Same(t, r1.cert, r2.cert)
+	// Total Sign calls: 1 (cached) + 1 (slow) + 1 (fast) = 3.
+	require.Equal(t, int32(3), signer.calls.Load())
+}
+
+func TestGetOrCreate_BoundsConcurrentGeneration(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+
+	var active, maxActive atomic.Int32
+	countingSigner := &concurrentTrackingSigner{
+		inner:     caKey,
+		active:    &active,
+		maxActive: &maxActive,
+		delay:     15 * time.Millisecond,
+	}
+
+	c, err := NewFromCA(caCert, countingSigner, 100, 24*time.Hour)
+	require.NoError(t, err)
+	c.mintSem = make(chan struct{}, 2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cert, genErr := c.GetOrCreate(fmt.Sprintf("sub-%d.example.com", idx))
+			require.NoError(t, genErr)
+			require.NotNil(t, cert)
+		}(i)
+	}
+	wg.Wait()
+
+	require.LessOrEqual(t, maxActive.Load(), int32(2))
+	require.Equal(t, int32(0), active.Load())
+}
+
+type concurrentTrackingSigner struct {
+	inner     crypto.Signer
+	active    *atomic.Int32
+	maxActive *atomic.Int32
+	delay     time.Duration
+}
+
+func (s *concurrentTrackingSigner) Public() crypto.PublicKey { return s.inner.Public() }
+
+func (s *concurrentTrackingSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	cur := s.active.Add(1)
+	for {
+		prev := s.maxActive.Load()
+		if cur <= prev || s.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.active.Add(-1)
+	time.Sleep(s.delay)
+	return s.inner.Sign(r, digest, opts)
 }
