@@ -909,7 +909,16 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		wrapped, err := mcpPolicy.WrapResponseBody(mcpServer, ct, finalResp.Body, mcpTrace)
 		if err != nil {
 			p.logger.Warn("mcp response wrap error", slog.String("error", err.Error()))
-		} else if wrapped != nil {
+			if finalResp != resp && finalResp.Body != nil {
+				_ = finalResp.Body.Close() // best-effort cleanup of replaced response body
+			}
+			result.Action = transform.ActionContinue
+			result.StatusCode = http.StatusBadGateway
+			result.Err = err
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if wrapped != nil {
 			finalResp.Body = wrapped
 		}
 	}

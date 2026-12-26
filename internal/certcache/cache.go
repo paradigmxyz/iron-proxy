@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 
@@ -35,6 +36,7 @@ type Cache struct {
 	mu       sync.Mutex
 	cache    *expirable.LRU[string, *tls.Certificate]
 	inflight map[string]*inflightCert
+	mintSem  chan struct{}
 }
 
 // New creates a Cache that loads the CA certificate and key from the given paths.
@@ -60,12 +62,14 @@ func NewFromCA(caCert *x509.Certificate, caKey crypto.Signer, maxSize int, leafE
 
 	cache := expirable.NewLRU[string, *tls.Certificate](maxSize, nil, leafExpiry)
 
+	maxConcurrentMints := max(4, runtime.GOMAXPROCS(0))
 	return &Cache{
 		caCert:     caCert,
 		caKey:      caKey,
 		leafExpiry: leafExpiry,
 		cache:      cache,
 		inflight:   make(map[string]*inflightCert),
+		mintSem:    make(chan struct{}, maxConcurrentMints),
 	}, nil
 }
 
@@ -96,7 +100,13 @@ func (c *Cache) GetOrCreate(domain string) (*tls.Certificate, error) {
 	c.inflight[domain] = call
 	c.mu.Unlock()
 
+	if c.mintSem != nil {
+		c.mintSem <- struct{}{}
+	}
 	cert, err := c.generate(domain)
+	if c.mintSem != nil {
+		<-c.mintSem
+	}
 	if err != nil {
 		err = fmt.Errorf("generating cert for %s: %w", domain, err)
 	}

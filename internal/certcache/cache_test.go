@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"os"
@@ -504,4 +505,57 @@ func TestGetOrCreate_DoesNotBlockOtherDomainsOrCacheHitsDuringSigning(t *testing
 	require.Same(t, r1.cert, r2.cert)
 	// Total Sign calls: 1 (cached) + 1 (slow) + 1 (fast) = 3.
 	require.Equal(t, int32(3), signer.calls.Load())
+}
+
+func TestGetOrCreate_BoundsConcurrentGeneration(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+
+	var active, maxActive atomic.Int32
+	countingSigner := &concurrentTrackingSigner{
+		inner:     caKey,
+		active:    &active,
+		maxActive: &maxActive,
+		delay:     15 * time.Millisecond,
+	}
+
+	c, err := NewFromCA(caCert, countingSigner, 100, 24*time.Hour)
+	require.NoError(t, err)
+	c.mintSem = make(chan struct{}, 2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cert, genErr := c.GetOrCreate(fmt.Sprintf("sub-%d.example.com", idx))
+			require.NoError(t, genErr)
+			require.NotNil(t, cert)
+		}(i)
+	}
+	wg.Wait()
+
+	require.LessOrEqual(t, maxActive.Load(), int32(2))
+	require.Equal(t, int32(0), active.Load())
+}
+
+type concurrentTrackingSigner struct {
+	inner     crypto.Signer
+	active    *atomic.Int32
+	maxActive *atomic.Int32
+	delay     time.Duration
+}
+
+func (s *concurrentTrackingSigner) Public() crypto.PublicKey { return s.inner.Public() }
+
+func (s *concurrentTrackingSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	cur := s.active.Add(1)
+	for {
+		prev := s.maxActive.Load()
+		if cur <= prev || s.maxActive.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.active.Add(-1)
+	time.Sleep(s.delay)
+	return s.inner.Sign(r, digest, opts)
 }

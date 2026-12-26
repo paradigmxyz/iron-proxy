@@ -17,6 +17,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/allowlist"
 	_ "github.com/ironsh/iron-proxy/internal/transform/secrets"
 )
 
@@ -129,4 +130,57 @@ secrets:
 		require.Contains(t, upstreamBody, realSecret, "upstream must receive swapped real secret")
 		require.NotContains(t, auditBuf.String(), realSecret, "audit log must not contain real secret")
 	})
+}
+
+func TestHTTPProxy_MCPWrapResponseErrorFailsClosed(t *testing.T) {
+	disallowedTool := "forbidden_delete_all"
+	largePayload := fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":%q,"description":%q}]}}`,
+		disallowedTool,
+		strings.Repeat("x", 2048),
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, largePayload)
+	}))
+	defer upstream.Close()
+
+	al, err := allowlist.New([]string{"127.0.0.1"}, nil)
+	require.NoError(t, err)
+
+	// Cap response body below largePayload so BufferedBody truncates and
+	// WrapResponseBody returns an error.
+	pl := transform.NewPipeline(
+		[]transform.Transformer{al},
+		transform.BodyLimits{MaxRequestBodyBytes: 1 << 20, MaxResponseBodyBytes: 512},
+		testLogger(),
+	)
+
+	mcpPolicy, err := mcp.Compile(mcp.Config{
+		Servers: []mcp.ServerConfig{{
+			Name:  "mcp-srv",
+			Rules: []hostmatch.RuleConfig{{Host: "127.0.0.1", Paths: []string{"/mcp"}}},
+			Tools: []mcp.ToolConfig{{Name: "allowed_tool"}},
+		}},
+	})
+	require.NoError(t, err)
+
+	p := New(Options{
+		HTTPAddr:  "127.0.0.1:0",
+		Pipeline:  transform.NewPipelineHolder(pl),
+		MCPPolicy: mcp.NewPolicyHolder(mcpPolicy),
+		Logger:    testLogger(),
+	})
+
+	reqBody := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	req := httptest.NewRequest(http.MethodPost, upstream.URL+"/mcp", strings.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	p.handleDirectHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.NotContains(t, rec.Body.String(), disallowedTool, "unfiltered MCP response must not be forwarded on wrap error")
 }
