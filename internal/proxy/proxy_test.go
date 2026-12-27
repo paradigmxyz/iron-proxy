@@ -1403,10 +1403,10 @@ func TestHTTPProxy_UserAgent(t *testing.T) {
 		wantGotUA string
 	}{
 		{
-			name:      "configured UA overwrites client UA",
+			name:      "client UA overrides configured default UA",
 			proxyUA:   browserUA,
 			clientUA:  "custom-client/1.0",
-			wantGotUA: browserUA,
+			wantGotUA: "custom-client/1.0",
 		},
 		{
 			name:      "configured UA sent when client omits UA",
