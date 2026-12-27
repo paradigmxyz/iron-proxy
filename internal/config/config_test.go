@@ -622,18 +622,21 @@ tls:
 		require.Equal(t, "Mozilla/5.0 FromEnv/1.0", cfg.Proxy.UserAgent)
 	})
 
-	t.Run("rejects CRLF", func(t *testing.T) {
-		yaml := `
-dns:
-  proxy_ip: "10.0.0.1"
-proxy:
-  user_agent: "Mozilla/5.0\r\nX-Injected: bad"
-tls:
-  ca_cert: "/tmp/ca.crt"
-  ca_key: "/tmp/ca.key"
-`
-		_, err := Load(strings.NewReader(yaml))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "proxy.user_agent must not contain CR or LF characters")
+	t.Run("rejects invalid header characters", func(t *testing.T) {
+		for _, bad := range []string{
+			"Mozilla/5.0\r\nX-Injected: bad",
+			"Mozilla/5.0\x00bad",
+			"Mozilla/5.0\x7fbad",
+		} {
+			cfg := &Config{
+				DNS:   DNS{ProxyIP: "10.0.0.1"},
+				Proxy: Proxy{UserAgent: bad},
+				TLS:   TLS{Mode: TLSModeMITM, CACert: "/tmp/ca.crt", CAKey: "/tmp/ca.key"},
+			}
+			applyDefaults(cfg)
+			err := Validate(cfg)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "proxy.user_agent is not a valid HTTP header value")
+		}
 	})
 }

@@ -49,13 +49,7 @@ type Authorizer func(context.Context, Authorization) (*Grant, error)
 
 // HTTPAuthorizer uses a proxy-only bearer token and does not follow redirects.
 func HTTPAuthorizer(endpoint, token string) Authorizer {
-	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: transform.WrapOutboundRoundTripper(http.DefaultTransport),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, a Authorization) (*Grant, error) {
 		body, err := json.Marshal(a)
 		if err != nil {

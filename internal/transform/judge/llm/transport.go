@@ -14,15 +14,15 @@ const defaultMaxTokens = 256
 
 // buildTransport mirrors the proxy's upstream-transport timeouts so a stuck
 // LLM endpoint can't hold a goroutine past the per-call context timeout.
-func buildTransport() http.RoundTripper {
-	return transform.WrapOutboundRoundTripper(&http.Transport{
+func buildTransport() *http.Transport {
+	return &http.Transport{
 		DialContext:           transform.DialOutbound,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-	})
+	}
 }
 
 // resolveAPIKey reads the named env var. Returns a descriptive error when

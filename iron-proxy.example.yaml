@@ -38,10 +38,10 @@ proxy:
   # to begin replying (e.g. LLM context-compaction endpoints).
   # upstream_response_header_timeout: "5m"
   #
-  # User-Agent header sent on all outbound HTTP requests (proxied upstream
-  # requests as well as iron-proxy's own control-plane, OAuth, and
-  # secret-backend requests). When unset, proxied requests keep the client's
-  # User-Agent (or Go's default if stripped by header_allowlist).
+  # User-Agent header sent on all proxied upstream requests (HTTP, HTTPS,
+  # and WebSocket), overriding any client-supplied User-Agent. When unset,
+  # proxied requests keep the client's User-Agent (or Go's default if
+  # stripped by header_allowlist).
   # Env override: IRON_PROXY_USER_AGENT
   # user_agent: "Mozilla/5.0 ..."
   #

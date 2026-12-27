@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
-	"github.com/ironsh/iron-proxy/internal/transform"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -378,8 +377,8 @@ func newHandlerTransport(
 		allowedEndpoints[handlerEndpointKey(endpoint)] = struct{}{}
 	}
 	return &handlerTransport{
-		guarded:          transform.WrapOutboundRoundTripper(newHTTPTransport(guardedDialer)),
-		loopback:         transform.WrapOutboundRoundTripper(newHTTPTransport(loopbackDialer)),
+		guarded:          newHTTPTransport(guardedDialer),
+		loopback:         newHTTPTransport(loopbackDialer),
 		allowedEndpoints: allowedEndpoints,
 	}
 }

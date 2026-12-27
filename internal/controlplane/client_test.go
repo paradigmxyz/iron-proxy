@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
 func testLogger() *slog.Logger {
@@ -90,23 +88,4 @@ func TestSyncRevoked(t *testing.T) {
 	var apiErr *APIError
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, ErrProxyRevoked, apiErr.Code)
-}
-
-func TestSyncUsesOutboundUserAgent(t *testing.T) {
-	const browserUA = "Mozilla/5.0 ControlPlaneTest/1.0"
-	transform.SetOutboundUserAgent(browserUA)
-	t.Cleanup(func() { transform.SetOutboundUserAgent("") })
-
-	var gotUA string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUA = r.Header.Get("User-Agent")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(SyncResponse{ConfigHash: "sha256:abc"})
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, "irpt_test", testLogger())
-	_, err := client.Sync(context.Background(), "")
-	require.NoError(t, err)
-	require.Equal(t, browserUA, gotUA)
 }

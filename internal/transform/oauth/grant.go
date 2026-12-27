@@ -234,11 +234,11 @@ func newTokenEndpointClient(headers map[string]string) *http.Client {
 	if transform.OutboundDialer() != nil {
 		base = transform.NewOutboundTransport()
 	}
-	transport := transform.WrapOutboundRoundTripper(base)
+	transport := base
 	if len(headers) > 0 {
 		transport = &headerInjectingTransport{
 			headers: headers,
-			base:    transport,
+			base:    base,
 		}
 	}
 	return &http.Client{

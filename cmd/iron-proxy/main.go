@@ -127,8 +127,6 @@ func main() {
 	pgManager := postgres.NewManager(logger)
 	pgListener := localPgListener
 
-	transform.SetOutboundUserAgent(cfg.Proxy.UserAgent)
-
 	var holder *transform.PipelineHolder
 	var mcpHolder *mcp.PolicyHolder
 	var gatewayHolder *mcpgateway.Holder
@@ -576,14 +574,11 @@ func initTenancy(cfg *config.Config, bodyLimits transform.BodyLimits, auditFunc 
 		Verifier:          tenancy.NewVerifier(keys, cfg.Tenancy.Token.Issuer, cfg.Tenancy.Token.Audience),
 		URL:               cfg.Tenancy.Config.URL,
 		ControlPlaneToken: controlPlaneToken,
-		HTTPClient: &http.Client{
-			Timeout:   10 * time.Second,
-			Transport: transform.WrapOutboundRoundTripper(http.DefaultTransport),
-		},
-		FreshFor: time.Duration(cfg.Tenancy.Config.FreshFor),
-		StaleFor: time.Duration(cfg.Tenancy.Config.StaleFor),
-		Build:    build,
-		Logger:   logger,
+		HTTPClient:        &http.Client{Timeout: 10 * time.Second},
+		FreshFor:          time.Duration(cfg.Tenancy.Config.FreshFor),
+		StaleFor:          time.Duration(cfg.Tenancy.Config.StaleFor),
+		Build:             build,
+		Logger:            logger,
 	}), nil
 }
 

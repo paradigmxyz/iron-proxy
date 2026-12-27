@@ -12,7 +12,6 @@ import (
 	"github.com/1Password/connect-sdk-go/onepassword"
 	"gopkg.in/yaml.v3"
 
-	"github.com/ironsh/iron-proxy/internal/transform"
 	"github.com/ironsh/iron-proxy/internal/version"
 )
 
@@ -45,11 +44,7 @@ func newOPConnectBuilder(logger *slog.Logger) *opConnectBuilder {
 	cache := &opConnectClientCache{
 		getenv: os.Getenv,
 		newClient: func(host, token string) opConnectClient {
-			ua := "iron-proxy/" + version.Version
-			if configured := transform.OutboundUserAgent(); configured != "" {
-				ua = configured
-			}
-			return opConnectSDKClient{c: connect.NewClientWithUserAgent(host, token, ua)}
+			return opConnectSDKClient{c: connect.NewClientWithUserAgent(host, token, "iron-proxy/"+version.Version)}
 		},
 	}
 	return &opConnectBuilder{clientFor: cache.get, logger: logger}
