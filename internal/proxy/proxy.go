@@ -140,8 +140,10 @@ type Options struct {
 	// an upstream SOCKS5/HTTP CONNECT proxy (see http.Transport.Proxy). nil
 	// means connect directly. Use config.UpstreamProxy.ProxyFunc to build one.
 	UpstreamProxy func(*http.Request) (*url.URL, error)
-	// UserAgent, when non-empty, sets the User-Agent header on every proxied
-	// upstream request (HTTP, HTTPS, and WebSocket).
+	// UserAgent, when non-empty, sets the default User-Agent header on proxied
+	// upstream requests (HTTP, HTTPS, and WebSocket) that do not already carry
+	// one (for example when omitted by the client or stripped by
+	// header_allowlist), replacing Go's default Go-http-client/* header.
 	UserAgent string
 	// Tenancy, when non-nil, enables tenancy mode: each CONNECT must carry a
 	// tenant token, and the tunnel's requests run through that tenant's
@@ -737,7 +739,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	sanitizeUpstreamHeaders(upstreamReq.Header)
-	if p.userAgent != "" {
+	if p.userAgent != "" && upstreamReq.Header.Get("User-Agent") == "" {
 		upstreamReq.Header.Set("User-Agent", p.userAgent)
 	}
 	// Strip client Accept-Encoding on MCP-matched requests so Go's
@@ -1107,7 +1109,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme, 
 	outReq.Host = host
 	outReq.RequestURI = ""
 	sanitizeUpstreamHeaders(outReq.Header)
-	if p.userAgent != "" {
+	if p.userAgent != "" && outReq.Header.Get("User-Agent") == "" {
 		outReq.Header.Set("User-Agent", p.userAgent)
 	}
 	outReq.Header.Set("Connection", "Upgrade")

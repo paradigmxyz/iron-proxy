@@ -123,9 +123,10 @@ type Proxy struct {
 	// upstream SOCKS5/HTTP CONNECT proxy. The standard HTTP_PROXY/HTTPS_PROXY/
 	// NO_PROXY environment variables override these fields when set.
 	UpstreamProxy UpstreamProxy `yaml:"upstream_proxy"`
-	// UserAgent, when non-empty, sets the User-Agent header on all proxied
-	// upstream requests (HTTP, HTTPS, and WebSocket), taking precedence over
-	// any client-supplied or transform-modified User-Agent.
+	// UserAgent, when non-empty, sets the default User-Agent header on proxied
+	// upstream requests (HTTP, HTTPS, and WebSocket) when the request does not
+	// already carry a non-empty User-Agent (e.g. omitted by the client or
+	// stripped by header_allowlist), replacing Go's default Go-http-client/*.
 	UserAgent string `yaml:"user_agent"`
 }
 
