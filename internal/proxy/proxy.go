@@ -57,6 +57,7 @@ type Proxy struct {
 	mcpGateway           *mcpgateway.Holder
 	responseRetryHandler *responseretry.Handler
 	logger               *slog.Logger
+	userAgent            string
 	// tenancy is set in tenancy mode: every request must belong to a tenant
 	// bound by its tunnel's tenant token.
 	tenancy *tenancy.Cache
@@ -139,6 +140,9 @@ type Options struct {
 	// an upstream SOCKS5/HTTP CONNECT proxy (see http.Transport.Proxy). nil
 	// means connect directly. Use config.UpstreamProxy.ProxyFunc to build one.
 	UpstreamProxy func(*http.Request) (*url.URL, error)
+	// UserAgent, when non-empty, sets the User-Agent header on every proxied
+	// upstream request (HTTP, HTTPS, and WebSocket).
+	UserAgent string
 	// Tenancy, when non-nil, enables tenancy mode: each CONNECT must carry a
 	// tenant token, and the tunnel's requests run through that tenant's
 	// pipeline instead of Pipeline. Requests without a tenant are refused.
@@ -177,6 +181,7 @@ func New(opts Options) *Proxy {
 		mcpGateway:           opts.MCPGateway,
 		responseRetryHandler: opts.ResponseRetryHandler,
 		logger:               opts.Logger,
+		userAgent:            opts.UserAgent,
 		tenancy:              opts.Tenancy,
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
@@ -732,6 +737,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 	copyHeaders(upstreamReq.Header, r.Header)
 	sanitizeUpstreamHeaders(upstreamReq.Header)
+	if p.userAgent != "" {
+		upstreamReq.Header.Set("User-Agent", p.userAgent)
+	}
 	// Strip client Accept-Encoding on MCP-matched requests so Go's
 	// http.Transport negotiates and decompresses gzip transparently instead
 	// of handing compressed bytes to the MCP response filter.
@@ -1099,6 +1107,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme, 
 	outReq.Host = host
 	outReq.RequestURI = ""
 	sanitizeUpstreamHeaders(outReq.Header)
+	if p.userAgent != "" {
+		outReq.Header.Set("User-Agent", p.userAgent)
+	}
 	outReq.Header.Set("Connection", "Upgrade")
 	outReq.Header.Set("Upgrade", "websocket")
 

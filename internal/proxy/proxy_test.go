@@ -1392,3 +1392,62 @@ func TestGetCertificate_DisallowedSNIDoesNotMintCert(t *testing.T) {
 	require.NotNil(t, cert)
 	require.Equal(t, 1, p.certCache.Len())
 }
+
+func TestHTTPProxy_UserAgent(t *testing.T) {
+	const browserUA = "Mozilla/5.0 ProxyTest/1.0"
+
+	cases := []struct {
+		name      string
+		proxyUA   string
+		clientUA  string
+		wantGotUA string
+	}{
+		{
+			name:      "configured UA overwrites client UA",
+			proxyUA:   browserUA,
+			clientUA:  "custom-client/1.0",
+			wantGotUA: browserUA,
+		},
+		{
+			name:      "configured UA sent when client omits UA",
+			proxyUA:   browserUA,
+			clientUA:  "",
+			wantGotUA: browserUA,
+		},
+		{
+			name:      "unset proxy UA preserves client UA",
+			proxyUA:   "",
+			clientUA:  "custom-client/1.0",
+			wantGotUA: "custom-client/1.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotUA string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUA = r.Header.Get("User-Agent")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer upstream.Close()
+
+			p, httpAddr, _, _ := startProxy(t)
+			p.userAgent = tc.proxyUA
+
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/test", httpAddr), nil)
+			require.NoError(t, err)
+			req.Host = upstream.Listener.Addr().String()
+			if tc.clientUA != "" {
+				req.Header.Set("User-Agent", tc.clientUA)
+			} else {
+				req.Header["User-Agent"] = []string{""}
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, tc.wantGotUA, gotUA)
+		})
+	}
+}

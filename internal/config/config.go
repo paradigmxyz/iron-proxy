@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
@@ -122,6 +123,10 @@ type Proxy struct {
 	// upstream SOCKS5/HTTP CONNECT proxy. The standard HTTP_PROXY/HTTPS_PROXY/
 	// NO_PROXY environment variables override these fields when set.
 	UpstreamProxy UpstreamProxy `yaml:"upstream_proxy"`
+	// UserAgent, when non-empty, sets the User-Agent header on all proxied
+	// upstream requests (HTTP, HTTPS, and WebSocket), taking precedence over
+	// any client-supplied or transform-modified User-Agent.
+	UserAgent string `yaml:"user_agent"`
 }
 
 // CIDRList is a list of CIDR strings whose presence in YAML is distinguishable
@@ -358,6 +363,9 @@ func Validate(cfg *Config) error {
 
 	if cfg.Proxy.UpstreamResponseHeaderTimeout <= 0 {
 		return fmt.Errorf("proxy.upstream_response_header_timeout must be positive; got %s", time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout))
+	}
+	if cfg.Proxy.UserAgent != "" && !httpguts.ValidHeaderFieldValue(cfg.Proxy.UserAgent) {
+		return fmt.Errorf("proxy.user_agent is not a valid HTTP header value")
 	}
 	if cfg.ControlPlane.PollInterval <= 0 {
 		return fmt.Errorf("control_plane.poll_interval must be positive; got %s", time.Duration(cfg.ControlPlane.PollInterval))

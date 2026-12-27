@@ -46,6 +46,9 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("IRON_PROXY_TUNNEL_LISTEN"); v != "" {
 		cfg.Proxy.TunnelListen = v
 	}
+	if v := os.Getenv("IRON_PROXY_USER_AGENT"); v != "" {
+		cfg.Proxy.UserAgent = v
+	}
 	if v := os.Getenv("IRON_TENANCY_ENABLED"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {

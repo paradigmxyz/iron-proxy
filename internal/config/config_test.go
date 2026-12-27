@@ -598,3 +598,45 @@ tls:
 		require.Contains(t, err.Error(), "control_plane.poll_interval must be positive")
 	})
 }
+
+func TestProxyUserAgent(t *testing.T) {
+	t.Run("from yaml", func(t *testing.T) {
+		yaml := `
+dns:
+  proxy_ip: "10.0.0.1"
+proxy:
+  user_agent: "Mozilla/5.0 TestBrowser/1.0"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+`
+		cfg, err := Load(strings.NewReader(yaml))
+		require.NoError(t, err)
+		require.Equal(t, "Mozilla/5.0 TestBrowser/1.0", cfg.Proxy.UserAgent)
+	})
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("IRON_PROXY_USER_AGENT", "Mozilla/5.0 FromEnv/1.0")
+		cfg := &Config{}
+		require.NoError(t, applyEnvOverrides(cfg))
+		require.Equal(t, "Mozilla/5.0 FromEnv/1.0", cfg.Proxy.UserAgent)
+	})
+
+	t.Run("rejects invalid header characters", func(t *testing.T) {
+		for _, bad := range []string{
+			"Mozilla/5.0\r\nX-Injected: bad",
+			"Mozilla/5.0\x00bad",
+			"Mozilla/5.0\x7fbad",
+		} {
+			cfg := &Config{
+				DNS:   DNS{ProxyIP: "10.0.0.1"},
+				Proxy: Proxy{UserAgent: bad},
+				TLS:   TLS{Mode: TLSModeMITM, CACert: "/tmp/ca.crt", CAKey: "/tmp/ca.key"},
+			}
+			applyDefaults(cfg)
+			err := Validate(cfg)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "proxy.user_agent is not a valid HTTP header value")
+		}
+	})
+}
