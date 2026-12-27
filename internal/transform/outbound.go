@@ -14,13 +14,54 @@ import (
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 var (
-	outboundMu   sync.RWMutex
-	outboundDial DialFunc
+	outboundMu        sync.RWMutex
+	outboundDial      DialFunc
+	outboundUserAgent string
 
 	defaultClientMu             sync.Mutex
 	savedDefaultClientTransport http.RoundTripper
 	defaultClientTransportSaved bool
 )
+
+// SetOutboundUserAgent installs a process-wide User-Agent header for outbound
+// HTTP requests made by iron-proxy (control plane, OAuth, transforms, secret
+// backends). Passing "" restores the default Go transport behavior.
+func SetOutboundUserAgent(ua string) {
+	outboundMu.Lock()
+	outboundUserAgent = ua
+	outboundMu.Unlock()
+}
+
+// OutboundUserAgent returns the configured outbound User-Agent, or "" when unset.
+func OutboundUserAgent() string {
+	outboundMu.RLock()
+	defer outboundMu.RUnlock()
+	return outboundUserAgent
+}
+
+type userAgentRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (t *userAgentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ua := OutboundUserAgent()
+	if ua == "" {
+		return t.base.RoundTrip(req)
+	}
+	r := req.Clone(req.Context())
+	r.Header.Set("User-Agent", ua)
+	return t.base.RoundTrip(r)
+}
+
+// WrapOutboundRoundTripper wraps base so every outbound request carries the
+// configured OutboundUserAgent when non-empty. A nil base defaults to
+// http.DefaultTransport.
+func WrapOutboundRoundTripper(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &userAgentRoundTripper{base: base}
+}
 
 // SetOutboundDialer installs a process-wide dialer for outbound requests made
 // by transforms and secret sources (OAuth token endpoints, GCP token
@@ -48,7 +89,7 @@ func SetOutboundDialer(dial DialFunc) {
 		savedDefaultClientTransport = http.DefaultClient.Transport
 		defaultClientTransportSaved = true
 	}
-	http.DefaultClient.Transport = NewOutboundTransport()
+	http.DefaultClient.Transport = WrapOutboundRoundTripper(NewOutboundTransport())
 }
 
 // OutboundDialer returns the installed dialer, or nil when none is installed.
@@ -94,8 +135,8 @@ func DialOutbound(ctx context.Context, network, addr string) (net.Conn, error) {
 }
 
 // NewOutboundClient returns an HTTP client whose dials use the installed
-// outbound dialer. Without an installed dialer it behaves like the default
-// client.
+// outbound dialer and whose requests carry the configured outbound User-Agent.
+// Without either installed it behaves like the default client.
 func NewOutboundClient() *http.Client {
-	return &http.Client{Transport: NewOutboundTransport()}
+	return &http.Client{Transport: WrapOutboundRoundTripper(NewOutboundTransport())}
 }

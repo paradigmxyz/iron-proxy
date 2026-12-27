@@ -1527,3 +1527,40 @@ tokens:
 	require.Equal(t, transform.ActionContinue, res.Action)
 	require.Equal(t, "Bearer minted-token", req.Header.Get("Authorization"))
 }
+
+func TestTokenEndpoint_UsesOutboundUserAgent(t *testing.T) {
+	const browserUA = "Mozilla/5.0 OAuthTest/1.0"
+	transform.SetOutboundUserAgent(browserUA)
+	t.Cleanup(func() { transform.SetOutboundUserAgent("") })
+
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"minted-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	t.Setenv("OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	tr, err := factory(yamlFromString(t, `
+tokens:
+  - grant: client_credentials
+    client_id:
+      type: env
+      var: OAUTH_CLIENT_ID
+    client_secret:
+      type: env
+      var: OAUTH_CLIENT_SECRET
+    token_endpoint: "`+srv.URL+`/token"
+    rules:
+      - host: "api.example.com"
+`), slog.Default())
+	require.NoError(t, err)
+
+	req := newRequest(t, http.MethodGet, "https://api.example.com/v1/x")
+	res, err := tr.TransformRequest(context.Background(), newContext(), req)
+	require.NoError(t, err)
+	require.Equal(t, transform.ActionContinue, res.Action)
+	require.Equal(t, browserUA, gotUA)
+}

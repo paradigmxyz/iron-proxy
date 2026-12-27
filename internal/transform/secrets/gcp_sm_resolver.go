@@ -209,7 +209,7 @@ func (r *gcpSMBuilder) client() *http.Client {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.httpClient == nil {
-		r.httpClient = &http.Client{Transport: transform.NewOutboundTransport()}
+		r.httpClient = &http.Client{Transport: transform.WrapOutboundRoundTripper(transform.NewOutboundTransport())}
 	}
 	return r.httpClient
 }
@@ -341,7 +341,7 @@ func sanitizeOAuthTokenError(err error) string {
 // future token refreshes, so it must not be tied to a single fetch's deadline.
 func gcpOutboundOAuthContext() context.Context {
 	client := &http.Client{
-		Transport: transform.NewOutboundTransport(),
+		Transport: transform.WrapOutboundRoundTripper(transform.NewOutboundTransport()),
 		Timeout:   fetchTimeout,
 	}
 	return context.WithValue(context.Background(), oauth2.HTTPClient, client)

@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+
+	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
 // SyncResponse is the parsed response from the sync endpoint.
@@ -45,7 +47,7 @@ func NewClient(baseURL, token string, logger *slog.Logger) *Client {
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Transport: &bearerTransport{
-				inner: http.DefaultTransport,
+				inner: transform.WrapOutboundRoundTripper(http.DefaultTransport),
 				token: token,
 			},
 		},

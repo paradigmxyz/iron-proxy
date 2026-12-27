@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -122,6 +123,10 @@ type Proxy struct {
 	// upstream SOCKS5/HTTP CONNECT proxy. The standard HTTP_PROXY/HTTPS_PROXY/
 	// NO_PROXY environment variables override these fields when set.
 	UpstreamProxy UpstreamProxy `yaml:"upstream_proxy"`
+	// UserAgent, when non-empty, sets the User-Agent header on all outbound
+	// HTTP requests (proxied upstream requests as well as iron-proxy's own
+	// control-plane, OAuth, and secret-backend requests).
+	UserAgent string `yaml:"user_agent"`
 }
 
 // CIDRList is a list of CIDR strings whose presence in YAML is distinguishable
@@ -358,6 +363,9 @@ func Validate(cfg *Config) error {
 
 	if cfg.Proxy.UpstreamResponseHeaderTimeout <= 0 {
 		return fmt.Errorf("proxy.upstream_response_header_timeout must be positive; got %s", time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout))
+	}
+	if strings.ContainsAny(cfg.Proxy.UserAgent, "\r\n") {
+		return fmt.Errorf("proxy.user_agent must not contain CR or LF characters")
 	}
 	if cfg.ControlPlane.PollInterval <= 0 {
 		return fmt.Errorf("control_plane.poll_interval must be positive; got %s", time.Duration(cfg.ControlPlane.PollInterval))

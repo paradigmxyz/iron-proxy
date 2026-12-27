@@ -598,3 +598,42 @@ tls:
 		require.Contains(t, err.Error(), "control_plane.poll_interval must be positive")
 	})
 }
+
+func TestProxyUserAgent(t *testing.T) {
+	t.Run("from yaml", func(t *testing.T) {
+		yaml := `
+dns:
+  proxy_ip: "10.0.0.1"
+proxy:
+  user_agent: "Mozilla/5.0 TestBrowser/1.0"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+`
+		cfg, err := Load(strings.NewReader(yaml))
+		require.NoError(t, err)
+		require.Equal(t, "Mozilla/5.0 TestBrowser/1.0", cfg.Proxy.UserAgent)
+	})
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("IRON_PROXY_USER_AGENT", "Mozilla/5.0 FromEnv/1.0")
+		cfg := &Config{}
+		require.NoError(t, applyEnvOverrides(cfg))
+		require.Equal(t, "Mozilla/5.0 FromEnv/1.0", cfg.Proxy.UserAgent)
+	})
+
+	t.Run("rejects CRLF", func(t *testing.T) {
+		yaml := `
+dns:
+  proxy_ip: "10.0.0.1"
+proxy:
+  user_agent: "Mozilla/5.0\r\nX-Injected: bad"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+`
+		_, err := Load(strings.NewReader(yaml))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "proxy.user_agent must not contain CR or LF characters")
+	})
+}
