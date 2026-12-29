@@ -349,7 +349,7 @@ func newIntegrationCA(t *testing.T) integrationCA {
 	t.Helper()
 
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	pool := x509.NewCertPool()

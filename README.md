@@ -273,6 +273,7 @@ tls:
   ca_key: "/etc/iron-proxy/ca.key" # Required
   cert_cache_size: 1000 # LRU cache for generated leaf certs
   leaf_cert_expiry_hours: 72
+  leaf_key_algorithm: "ecdsa-p256" # "ecdsa-p256" (default) or "ecdsa-p384"
 
 transforms:
   - name: allowlist

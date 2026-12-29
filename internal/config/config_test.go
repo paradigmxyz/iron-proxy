@@ -56,6 +56,7 @@ func TestLoad_Defaults(t *testing.T) {
 	require.Equal(t, ":80", cfg.Proxy.HTTPListen)
 	require.Equal(t, ":443", cfg.Proxy.HTTPSListen)
 	require.Equal(t, 1000, cfg.TLS.CertCacheSize)
+	require.Equal(t, "ecdsa-p256", cfg.TLS.LeafKeyAlgorithm)
 	require.Equal(t, ":9090", cfg.Metrics.Listen)
 	require.Equal(t, "info", cfg.Log.Level)
 }
@@ -135,6 +136,18 @@ log:
   level: "trace"
 `,
 			wantErr: "unknown log level",
+		},
+		{
+			name: "invalid leaf key algorithm",
+			yaml: `
+dns:
+  proxy_ip: "10.0.0.1"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+  leaf_key_algorithm: "ecdsa-p521"
+`,
+			wantErr: "tls.leaf_key_algorithm",
 		},
 		{
 			name: "dns record missing name",
@@ -596,6 +609,44 @@ tls:
 		_, err := Load(strings.NewReader(yaml))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "control_plane.poll_interval must be positive")
+	})
+}
+
+func TestLeafKeyAlgorithm(t *testing.T) {
+	t.Run("from yaml", func(t *testing.T) {
+		yaml := `
+dns:
+  proxy_ip: "10.0.0.1"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+  leaf_key_algorithm: "ecdsa-p384"
+`
+		cfg, err := Load(strings.NewReader(yaml))
+		require.NoError(t, err)
+		require.Equal(t, "ecdsa-p384", cfg.TLS.LeafKeyAlgorithm)
+	})
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("IRON_TLS_LEAF_KEY_ALGORITHM", "ecdsa-p384")
+		cfg := &Config{}
+		require.NoError(t, applyEnvOverrides(cfg))
+		require.Equal(t, "ecdsa-p384", cfg.TLS.LeafKeyAlgorithm)
+	})
+
+	t.Run("rejects unknown algorithm", func(t *testing.T) {
+		yaml := `
+dns:
+  proxy_ip: "10.0.0.1"
+tls:
+  ca_cert: "/tmp/ca.crt"
+  ca_key: "/tmp/ca.key"
+  leaf_key_algorithm: "rsa2048"
+`
+		_, err := Load(strings.NewReader(yaml))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "tls.leaf_key_algorithm")
+		require.Contains(t, err.Error(), "rsa2048")
 	})
 }
 

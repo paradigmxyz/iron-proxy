@@ -157,12 +157,22 @@ type TLS struct {
 	CAKey               string `yaml:"ca_key"`
 	CertCacheSize       int    `yaml:"cert_cache_size"`
 	LeafCertExpiryHours int    `yaml:"leaf_cert_expiry_hours"`
+	// LeafKeyAlgorithm selects the key algorithm for generated leaf
+	// certificates: "ecdsa-p256" (default) or "ecdsa-p384". It is independent
+	// of the CA key algorithm.
+	LeafKeyAlgorithm string `yaml:"leaf_key_algorithm"`
 }
 
 // TLS mode values.
 const (
 	TLSModeMITM    = "mitm"
 	TLSModeSNIOnly = "sni-only"
+)
+
+// TLS leaf key algorithm values.
+const (
+	TLSLeafKeyAlgorithmECDSAP256 = "ecdsa-p256"
+	TLSLeafKeyAlgorithmECDSAP384 = "ecdsa-p384"
 )
 
 // Transform is a named transform with arbitrary config.
@@ -318,6 +328,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.TLS.LeafCertExpiryHours == 0 {
 		cfg.TLS.LeafCertExpiryHours = 72
 	}
+	if cfg.TLS.LeafKeyAlgorithm == "" {
+		cfg.TLS.LeafKeyAlgorithm = TLSLeafKeyAlgorithmECDSAP256
+	}
 	if cfg.Metrics.Listen == "" {
 		cfg.Metrics.Listen = ":9090"
 	}
@@ -356,6 +369,12 @@ func Validate(cfg *Config) error {
 		// CA cert/key are ignored in sni-only mode; no requirement.
 	default:
 		return fmt.Errorf("tls.mode must be %q or %q; got %q", TLSModeMITM, TLSModeSNIOnly, cfg.TLS.Mode)
+	}
+
+	switch cfg.TLS.LeafKeyAlgorithm {
+	case TLSLeafKeyAlgorithmECDSAP256, TLSLeafKeyAlgorithmECDSAP384:
+	default:
+		return fmt.Errorf("tls.leaf_key_algorithm must be %q or %q; got %q", TLSLeafKeyAlgorithmECDSAP256, TLSLeafKeyAlgorithmECDSAP384, cfg.TLS.LeafKeyAlgorithm)
 	}
 
 	if _, err := parseLogLevel(cfg.Log.Level); err != nil {

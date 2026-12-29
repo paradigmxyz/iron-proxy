@@ -118,7 +118,7 @@ func TestHTTPProxy_RetriesRefusedStreamWithBody(t *testing.T) {
 	const maxBody = 32
 
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	cases := []struct {
@@ -234,7 +234,7 @@ func (c *cancelOnReadBody) Close() error { return nil }
 
 func TestHTTPProxy_PrepareReplayBodyClientCancel(t *testing.T) {
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	pipeline := transform.NewPipeline(nil, transform.BodyLimits{MaxRequestBodyBytes: 1 << 20}, testLogger())
@@ -346,7 +346,7 @@ func (b *blockingReadBody) Close() error { return nil }
 
 func TestHTTPProxy_ReplayBufferBudgetExhaustionAndRelease(t *testing.T) {
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	// Upstream echoing request bodies over HTTP/1.1 for streaming fallback verification.
@@ -470,7 +470,7 @@ func closedChan() chan struct{} {
 
 func TestHTTPProxy_ReplayBufferBudgetSkipsH2RetryWhenExhausted(t *testing.T) {
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	pipeline := transform.NewPipeline(nil, transform.BodyLimits{MaxRequestBodyBytes: 64}, testLogger())

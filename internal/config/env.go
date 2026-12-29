@@ -74,6 +74,9 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("IRON_TLS_CA_KEY"); v != "" {
 		cfg.TLS.CAKey = v
 	}
+	if v := os.Getenv("IRON_TLS_LEAF_KEY_ALGORITHM"); v != "" {
+		cfg.TLS.LeafKeyAlgorithm = v
+	}
 	if v := os.Getenv("IRON_METRICS_LISTEN"); v != "" {
 		cfg.Metrics.Listen = v
 	}
