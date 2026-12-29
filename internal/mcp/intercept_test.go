@@ -345,6 +345,23 @@ func TestWrapResponseBodySSELeavesUnrelatedToolsArrayAlone(t *testing.T) {
 	require.Contains(t, string(out), "another_unknown")
 }
 
+// TestWrapResponseBodySSEPassesLargeSingleLineResult covers servers that send a
+// whole tools/call result as one data line of several MiB.
+func TestWrapResponseBodySSEPassesLargeSingleLineResult(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	stream := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" +
+		strings.Repeat("x", 5<<20) + "\"}]}}\n\n"
+	tr := &Trace{Server: s.Name}
+	wrapped, err := p.WrapResponseBody(s, "text/event-stream", io.NopCloser(strings.NewReader(stream)), tr)
+	require.NoError(t, err)
+
+	out, err := io.ReadAll(wrapped)
+	require.NoError(t, err)
+	require.True(t, stream == string(out), "large SSE event must pass through unchanged")
+}
+
 func TestEvaluateRequestEnforcesPostRegardlessOfContentType(t *testing.T) {
 	p := newTestPolicy(t)
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_repo"}}`
