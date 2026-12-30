@@ -17,7 +17,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ironsh/iron-proxy/internal/headers"
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
@@ -85,16 +84,14 @@ type resolvedSecret struct {
 
 // headerMatcher selects request headers to scan. Exactly one of name or re is set.
 type headerMatcher struct {
-	name     string         // canonical header name; "" if regex
-	wireName string         // header name with the user's original casing; "" if regex
-	re       *regexp.Regexp // nil if literal name match
+	name string         // canonical header name; "" if regex
+	re   *regexp.Regexp // nil if literal name match
 }
 
 // parseHeaderMatchers compiles match_headers entries. Patterns delimited by
 // "/.../" are compiled as case-insensitive regular expressions matched against
-// canonical header names; all other entries are literal header names. Literal
-// names are matched case-insensitively (via canonicalization) but the user's
-// original casing is preserved when writing the header back over the wire.
+// canonical header names; all other entries are literal header names matched
+// case-insensitively via canonicalization.
 func parseHeaderMatchers(patterns []string, ctx string) ([]headerMatcher, error) {
 	if len(patterns) == 0 {
 		return nil, nil
@@ -109,7 +106,7 @@ func parseHeaderMatchers(patterns []string, ctx string) ([]headerMatcher, error)
 			matchers = append(matchers, headerMatcher{re: re})
 			continue
 		}
-		matchers = append(matchers, headerMatcher{name: http.CanonicalHeaderKey(p), wireName: p})
+		matchers = append(matchers, headerMatcher{name: http.CanonicalHeaderKey(p)})
 	}
 	return matchers, nil
 }
@@ -426,7 +423,7 @@ func (s *Secrets) injectSecret(req *http.Request, sec *resolvedSecret, realValue
 
 	var locations []string
 	if sec.injectHeader != "" {
-		headers.Set(req.Header, sec.injectHeader, formatted)
+		req.Header.Set(sec.injectHeader, formatted)
 		locations = append(locations, "header:"+sec.injectHeader)
 	}
 	if sec.injectQueryParam != "" {
@@ -468,35 +465,29 @@ func (s *Secrets) swapHeaders(req *http.Request, sec *resolvedSecret, realValue 
 	}
 
 	processed := make(map[string]struct{})
-	// swap scans the header identified by its canonical name and, on a match,
-	// rewrites it under wireName so the user's requested casing is sent over
-	// the wire. For regex matches wireName is the header's existing casing.
-	swap := func(canonical, wireName string) {
+	swap := func(canonical string) {
 		if _, done := processed[canonical]; done {
 			return
 		}
 		processed[canonical] = struct{}{}
-		hit := false
-		headers.Swap(req.Header, canonical, wireName, func(v string) string {
+		vals := req.Header[canonical]
+		for i, v := range vals {
 			if headerContains(canonical, v, sec.proxyValue) {
-				hit = true
+				vals[i] = replaceInHeader(canonical, v, sec.proxyValue, realValue)
+				locations = append(locations, "header:"+canonical)
 			}
-			return replaceInHeader(canonical, v, sec.proxyValue, realValue)
-		})
-		if hit {
-			locations = append(locations, "header:"+wireName)
 		}
 	}
 	for _, m := range sec.matchHeaders {
 		if m.re != nil {
 			for name := range req.Header {
 				if m.re.MatchString(name) {
-					swap(name, name)
+					swap(name)
 				}
 			}
 			continue
 		}
-		swap(m.name, m.wireName)
+		swap(m.name)
 	}
 	return locations
 }

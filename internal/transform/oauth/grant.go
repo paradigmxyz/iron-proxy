@@ -17,7 +17,6 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 	"golang.org/x/oauth2/jwt"
 
-	"github.com/ironsh/iron-proxy/internal/headers"
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
 
@@ -225,7 +224,9 @@ func (t *headerInjectingTransport) RoundTrip(req *http.Request) (*http.Response,
 	// Clone before mutating: the oauth2 lib may retry, and we must not leak
 	// header mutations back to the caller's request object.
 	r := req.Clone(req.Context())
-	headers.Apply(r.Header, t.headers)
+	for k, v := range t.headers {
+		r.Header.Set(k, v)
+	}
 	return t.base.RoundTrip(r)
 }
 

@@ -67,7 +67,7 @@ func TestHeaderAllowlist_NonCanonicalMapKeys(t *testing.T) {
 
 	req := httptest.NewRequest("GET", "http://example.com/", nil)
 	req.Header.Set("Accept", "application/json")
-	// Keys written with preserved wire casing, as internal/headers does.
+	// Non-canonical map keys should still be matched and stripped.
 	req.Header["x-api-key"] = []string{"secret"}
 	req.Header["X-API-TOKEN"] = []string{"secret"}
 	req.Header["x-keep"] = []string{"1"}
