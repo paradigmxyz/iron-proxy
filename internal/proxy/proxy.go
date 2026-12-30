@@ -635,7 +635,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	if rejectResp != nil {
 		result.Action = transform.ShortCircuitAction(result.RequestTransforms)
 		result.StatusCode = rejectResp.StatusCode
-		p.writeResponse(w, rejectResp)
+		_ = p.writeResponse(w, rejectResp) // reject bodies are in memory, so reading them cannot fail
 		return
 	}
 
@@ -670,7 +670,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 			if rejectResp != nil {
 				result.Action = transform.ActionReject
 				result.StatusCode = rejectResp.StatusCode
-				p.writeResponse(w, rejectResp)
+				_ = p.writeResponse(w, rejectResp) // reject bodies are in memory, so reading them cannot fail
 				return
 			}
 		}
@@ -933,7 +933,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 	}
 
-	p.writeResponse(w, finalResp)
+	if err := p.writeResponse(w, finalResp); err != nil {
+		abortResponse(w, r, result, err)
+	}
 }
 
 type multiReadCloser struct {
@@ -1218,7 +1220,9 @@ func (p *Proxy) writeRefusedUpgrade(w http.ResponseWriter, r *http.Request, pl *
 	}
 	result.Action = transform.ShortCircuitAction(result.ResponseTransforms)
 	result.StatusCode = finalResp.StatusCode
-	p.writeResponse(w, finalResp)
+	if err := p.writeResponse(w, finalResp); err != nil {
+		abortResponse(w, r, result, err)
+	}
 }
 
 // shouldFlush reports whether an unbuffered response should be flushed
@@ -1235,7 +1239,10 @@ func shouldFlush(resp *http.Response) bool {
 	return err == nil && mediaType == "text/event-stream"
 }
 
-func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
+// writeResponse sends resp to the client. It returns an error only when reading
+// the upstream body fails, in which case the caller must not let the response
+// end normally. Client write errors are logged.
+func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) error {
 	copyHeaders(w.Header(), resp.Header)
 	// Forward upstream trailers (e.g. gRPC status) after the body. HTTP/1.1
 	// sends trailers only on a chunked body, so a response that has them drops
@@ -1260,7 +1267,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
 		if _, err := io.Copy(w, buf.StreamingReader()); err != nil {
 			p.logger.Warn("response body copy error", slog.String("error", err.Error()))
 		}
-		return
+		return nil
 	}
 
 	var reader io.Reader
@@ -1272,7 +1279,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
 
 	w.WriteHeader(resp.StatusCode)
 	if reader == nil {
-		return
+		return nil
 	}
 
 	if shouldFlush(resp) {
@@ -1284,24 +1291,61 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
 				if n > 0 {
 					if _, writeErr := w.Write(chunk[:n]); writeErr != nil {
 						p.logger.Warn("response body write error", slog.String("error", writeErr.Error()))
-						break
+						return nil
 					}
 					flusher.Flush()
 				}
+				if readErr == io.EOF {
+					return nil
+				}
 				if readErr != nil {
-					if readErr != io.EOF {
-						p.logger.Warn("response body read error", slog.String("error", readErr.Error()))
-					}
-					break
+					p.logger.Warn("response body read error", slog.String("error", readErr.Error()))
+					return fmt.Errorf("reading upstream response body: %w", readErr)
 				}
 			}
-			return
 		}
 	}
 
-	if _, err := io.Copy(w, reader); err != nil {
+	src := &readErrRecorder{r: reader}
+	if _, err := io.Copy(w, src); err != nil {
 		p.logger.Warn("response body copy error", slog.String("error", err.Error()))
 	}
+	if src.err != nil {
+		return fmt.Errorf("reading upstream response body: %w", src.err)
+	}
+	return nil
+}
+
+// readErrRecorder keeps the read error of r, which io.Copy does not tell apart
+// from a write error.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+// abortResponse ends a response whose upstream body failed partway, so the
+// client sees a broken response instead of a complete one. It records why on
+// result, keeping the status already sent, and does not return.
+func abortResponse(w http.ResponseWriter, r *http.Request, result *transform.PipelineResult, err error) {
+	if errors.Is(r.Context().Err(), context.Canceled) {
+		result.ClientCanceled = true
+	} else {
+		result.Err = err
+	}
+	// net/http drops what it still buffers when a handler panics. Without this
+	// flush a short response would lose its status and partial body, and a client
+	// on a reused connection could send the request again. A flush error means the
+	// client is gone, and the response is aborted either way.
+	_ = http.NewResponseController(w).Flush()
+	panic(http.ErrAbortHandler)
 }
 
 // buildTransport creates the HTTP transport used for upstream requests.
