@@ -10,10 +10,12 @@ import (
 const (
 	// maxSSELineBytes bounds a single SSE line (including its terminator) so a
 	// newline-less upstream stream cannot exhaust memory.
-	maxSSELineBytes = 1 << 20 // 1 MiB
+	// A server may send a whole JSON-RPC message as one data line, so the cap
+	// matches the one for application/json responses.
+	maxSSELineBytes = maxMCPResponseBytes
 
 	// maxSSEEventBytes bounds a single SSE event across all of its lines.
-	maxSSEEventBytes = 4 << 20 // 4 MiB
+	maxSSEEventBytes = maxMCPResponseBytes
 )
 
 // sseEvent is one parsed SSE event. Lines other than data:/event:/id:/retry:

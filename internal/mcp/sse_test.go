@@ -87,7 +87,7 @@ func TestReadSSEEventOversizeMultilineFails(t *testing.T) {
 	// Multiple valid lines whose combined size exceeds maxSSEEventBytes.
 	line := "data: " + strings.Repeat("x", 512<<10) + "\n" // ~512 KiB per line
 	var buf strings.Builder
-	for i := 0; i < 10; i++ { // ~5 MiB > 4 MiB maxSSEEventBytes
+	for buf.Len() <= maxSSEEventBytes {
 		buf.WriteString(line)
 	}
 	buf.WriteByte('\n')
