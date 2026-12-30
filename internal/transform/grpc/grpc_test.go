@@ -628,11 +628,8 @@ func TestProtoToHeaders_CanonicalizesKeys(t *testing.T) {
 		"x-id-token": {Values: []string{"first"}},
 		"X-ID-TOKEN": {Values: []string{"second"}},
 	})
-	_, hasLower := got["x-id-token"]
-	require.False(t, hasLower)
-	_, hasUpper := got["X-ID-TOKEN"]
-	require.False(t, hasUpper)
-	require.ElementsMatch(t, []string{"first", "second"}, got.Values("X-Id-Token"))
+	require.Len(t, got, 1)
+	require.ElementsMatch(t, []string{"first", "second"}, got["X-Id-Token"])
 
 	got.Del("X-Id-Token")
 	require.Empty(t, got)
