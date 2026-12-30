@@ -137,21 +137,16 @@ func restrictTransformEntries(raw json.RawMessage) (json.RawMessage, []string, e
 		}
 
 		if meta.Name == "oauth_token" {
-			tokens, _ := cfg["tokens"].([]any)
-			keptTokens := make([]any, 0, len(tokens))
-			dropped := 0
-			for j, tok := range tokens {
-				if reason, found := findDisallowedSource(tok, fmt.Sprintf("tokens[%d]", j)); found {
-					reasons = append(reasons, fmt.Sprintf("transforms[%d] (%s): %s", i, meta.Name, reason))
-					dropped++
-					continue
-				}
-				keptTokens = append(keptTokens, tok)
-			}
-			if dropped > 0 && len(keptTokens) == 0 {
+			if !filterEntryList(cfg, "tokens", i, meta.Name, &reasons) {
 				continue
 			}
-			cfg["tokens"] = keptTokens
+		}
+		if meta.Name == "aws_auth" {
+			if _, hasAccounts := cfg["accounts"]; hasAccounts {
+				if !filterEntryList(cfg, "accounts", i, meta.Name, &reasons) {
+					continue
+				}
+			}
 		}
 		if reason, found := findDisallowedSource(cfg, "config"); found {
 			reasons = append(reasons, fmt.Sprintf("transforms[%d] (%s): %s", i, meta.Name, reason))
@@ -166,6 +161,32 @@ func restrictTransformEntries(raw json.RawMessage) (json.RawMessage, []string, e
 		return nil, nil, fmt.Errorf("marshaling transforms: %w", err)
 	}
 	return out, reasons, nil
+}
+
+// filterEntryList filters a list field (e.g. oauth_token's "tokens" or
+// aws_auth's "accounts") in place, dropping entries that reference disallowed
+// tenant source types. Returns false when every entry was dropped and the
+// enclosing transform should be dropped too.
+func filterEntryList(cfg map[string]any, field string, transformIdx int, transformName string, reasons *[]string) bool {
+	entries, ok := cfg[field].([]any)
+	if !ok {
+		return true
+	}
+	kept := make([]any, 0, len(entries))
+	dropped := 0
+	for j, entry := range entries {
+		if reason, found := findDisallowedSource(entry, fmt.Sprintf("%s[%d]", field, j)); found {
+			*reasons = append(*reasons, fmt.Sprintf("transforms[%d] (%s): %s", transformIdx, transformName, reason))
+			dropped++
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if dropped > 0 && len(kept) == 0 {
+		return false
+	}
+	cfg[field] = kept
+	return true
 }
 
 func jsonValuePresent(raw json.RawMessage) bool {

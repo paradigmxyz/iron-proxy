@@ -71,6 +71,11 @@ func newContext() *transform.TransformContext {
 // is expected to strip this placeholder signature and re-sign.
 func signedRequest(t *testing.T, method, rawURL, region, service string, body []byte, maxBytes int64) *http.Request {
 	t.Helper()
+	return signedRequestWithKey(t, "AKIAIOSFODNN7EXAMPLE", method, rawURL, region, service, body, maxBytes)
+}
+
+func signedRequestWithKey(t *testing.T, accessKeyID, method, rawURL, region, service string, body []byte, maxBytes int64) *http.Request {
+	t.Helper()
 	var bodyReader io.Reader = http.NoBody
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -90,7 +95,7 @@ func signedRequest(t *testing.T, method, rawURL, region, service string, body []
 	}
 	signer := v4.NewSigner()
 	creds := aws.Credentials{
-		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		AccessKeyID:     accessKeyID,
 		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 	}
 	require.NoError(t, signer.SignHTTP(context.Background(), creds, req, hash, service, region, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)))
@@ -172,9 +177,10 @@ secret_access_key: {type: env, var: AWS_SECRET_ACCESS_KEY}
 
 	t.Run("valid minimal config", func(t *testing.T) {
 		a := buildTransformWith(t, minimalYAML, mapBuilder(srcs))
-		require.Equal(t, "static", a.credsKind())
-		require.Nil(t, a.allowedRegions)
-		require.Nil(t, a.allowedServices)
+		require.Len(t, a.accounts, 1)
+		require.Equal(t, "static", a.accounts[0].credsKind())
+		require.Nil(t, a.accounts[0].allowedRegions)
+		require.Nil(t, a.accounts[0].allowedServices)
 	})
 
 	t.Run("rejects both static and credentials_provider", func(t *testing.T) {
@@ -215,7 +221,8 @@ rules:
 		stub := &stubCredsProvider{creds: aws.Credentials{AccessKeyID: "AKIA", SecretAccessKey: "shh"}}
 		a, err := newFromConfig(c, slog.Default(), mapBuilder(srcs), stubCredBuilder(stub))
 		require.NoError(t, err)
-		require.Equal(t, "workload_identity", a.credsKind())
+		require.Len(t, a.accounts, 1)
+		require.Equal(t, "workload_identity", a.accounts[0].credsKind())
 	})
 
 	t.Run("allow lists compiled into sets", func(t *testing.T) {
@@ -227,10 +234,11 @@ allowed_services: ["bedrock", "s3"]
 rules:
   - host: "*.amazonaws.com"
 `, mapBuilder(srcs))
-		require.Contains(t, a.allowedRegions, "us-east-1")
-		require.Contains(t, a.allowedRegions, "eu-west-1")
-		require.Contains(t, a.allowedServices, "bedrock")
-		require.Contains(t, a.allowedServices, "s3")
+		require.Len(t, a.accounts, 1)
+		require.Contains(t, a.accounts[0].allowedRegions, "us-east-1")
+		require.Contains(t, a.accounts[0].allowedRegions, "eu-west-1")
+		require.Contains(t, a.accounts[0].allowedServices, "bedrock")
+		require.Contains(t, a.accounts[0].allowedServices, "s3")
 	})
 }
 
@@ -628,4 +636,363 @@ func TestHopByHopHeadersAreNotSigned(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStaticSessionToken(t *testing.T) {
+	const cfg = `
+access_key_id:     {type: env, var: AK}
+secret_access_key: {type: env, var: SK}
+session_token:     {type: env, var: ST}
+rules:
+  - host: "*.amazonaws.com"
+`
+	signingTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	t.Run("signs with the session token and sets X-Amz-Security-Token", func(t *testing.T) {
+		srcs := map[string]secrets.Source{
+			"AK": &staticSource{name: "ak", value: "ASIAEXAMPLE"},
+			"SK": &staticSource{name: "sk", value: "secret-example"},
+			"ST": &staticSource{name: "st", value: "token-example"},
+		}
+		a := buildTransformWith(t, cfg, mapBuilder(srcs))
+		a.now = func() time.Time { return signingTime }
+
+		req := signedRequest(t, http.MethodGet, "https://ec2.ap-southeast-1.amazonaws.com/?Action=DescribeInstances&Version=2016-11-15", "ap-southeast-1", "ec2", nil, 1<<20)
+		tctx := newContext()
+		res, err := a.TransformRequest(context.Background(), tctx, req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Equal(t, "token-example", req.Header.Get("X-Amz-Security-Token"))
+		require.Contains(t, req.Header.Get("Authorization"), "Credential=ASIAEXAMPLE/20250102/ap-southeast-1/ec2/aws4_request")
+		require.Contains(t, req.Header.Get("Authorization"), "x-amz-security-token")
+		require.Contains(t, tctx.DrainAnnotations()["injected"], "header:X-Amz-Security-Token")
+
+		// The signature must match what the SDK computes for these credentials.
+		want := req.Clone(context.Background())
+		stripInboundSignatureHeaders(want)
+		want.Header.Set("X-Amz-Content-Sha256", emptyPayloadSHA256)
+		require.NoError(t, v4.NewSigner().SignHTTP(context.Background(), aws.Credentials{
+			AccessKeyID: "ASIAEXAMPLE", SecretAccessKey: "secret-example", SessionToken: "token-example",
+		}, want, emptyPayloadSHA256, "ec2", "ap-southeast-1", signingTime))
+		require.Equal(t, want.Header.Get("Authorization"), req.Header.Get("Authorization"))
+	})
+
+	t.Run("session token failure rejects the request", func(t *testing.T) {
+		srcs := map[string]secrets.Source{
+			"AK": &staticSource{name: "ak", value: "ASIAEXAMPLE"},
+			"SK": &staticSource{name: "sk", value: "secret-example"},
+			"ST": &staticSource{name: "st", err: fmt.Errorf("file missing")},
+		}
+		a := buildTransformWith(t, cfg, mapBuilder(srcs))
+		req := signedRequest(t, http.MethodGet, "https://sts.amazonaws.com/", "us-east-1", "sts", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionReject, res.Action)
+		require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+	})
+
+	t.Run("empty session token rejects the request", func(t *testing.T) {
+		srcs := map[string]secrets.Source{
+			"AK": &staticSource{name: "ak", value: "ASIAEXAMPLE"},
+			"SK": &staticSource{name: "sk", value: "secret-example"},
+			"ST": &staticSource{name: "st", value: ""},
+		}
+		a := buildTransformWith(t, cfg, mapBuilder(srcs))
+		req := signedRequest(t, http.MethodGet, "https://sts.amazonaws.com/", "us-east-1", "sts", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionReject, res.Action)
+		require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
+	})
+
+	t.Run("session_token alone is a config error", func(t *testing.T) {
+		var c config
+		node := yamlFromString(t, `
+session_token: {type: env, var: ST}
+rules:
+  - host: "*.amazonaws.com"
+`)
+		require.NoError(t, node.Decode(&c))
+		_, err := newFromConfig(c, slog.Default(), mapBuilder(nil), errCredBuilder)
+		require.ErrorContains(t, err, "access_key_id is required")
+	})
+
+	t.Run("session_token with credentials_provider is a config error", func(t *testing.T) {
+		var c config
+		node := yamlFromString(t, `
+session_token: {type: env, var: ST}
+credentials_provider: {type: workload_identity}
+rules:
+  - host: "*.amazonaws.com"
+`)
+		require.NoError(t, node.Decode(&c))
+		_, err := newFromConfig(c, slog.Default(), mapBuilder(nil), errCredBuilder)
+		require.ErrorContains(t, err, "not both")
+	})
+}
+
+func TestAccountsAndInboundAccessKeyID(t *testing.T) {
+	srcs := map[string]secrets.Source{
+		"AK_A":       &staticSource{name: "ak-a", value: "AKIAACCOUNTA"},
+		"SK_A":       &staticSource{name: "sk-a", value: "secret-a"},
+		"AK_B":       &staticSource{name: "ak-b", value: "AKIAACCOUNTB"},
+		"SK_B":       &staticSource{name: "sk-b", value: "secret-b"},
+		"ST_B":       &staticSource{name: "st-b", value: "token-b"},
+		"AK_DEFAULT": &staticSource{name: "ak-def", value: "AKIADEFAULT"},
+		"SK_DEFAULT": &staticSource{name: "sk-def", value: "secret-def"},
+	}
+	const route53URL = "https://route53.amazonaws.com/2013-04-01/hostedzone"
+
+	t.Run("selects account by inbound_access_key_id and rejects unknown keys fail-closed", func(t *testing.T) {
+		a := buildTransformWith(t, `
+accounts:
+  - inbound_access_key_id: PLACEHOLDERA
+    access_key_id:     {type: env, var: AK_A}
+    secret_access_key: {type: env, var: SK_A}
+    allowed_regions:   ["eu-west-1"]
+    allowed_services:  ["s3"]
+    rules:
+      - host: "*.amazonaws.com"
+  - inbound_access_key_id: PLACEHOLDERB
+    access_key_id:     {type: env, var: AK_B}
+    secret_access_key: {type: env, var: SK_B}
+    session_token:     {type: env, var: ST_B}
+    allowed_regions:   ["us-east-1"]
+    allowed_services:  ["route53"]
+    rules:
+      - host: "*.amazonaws.com"
+`, mapBuilder(srcs))
+
+		// Key B routes to account B and respects B's gates, not A's.
+		reqB := signedRequestWithKey(t, "PLACEHOLDERB", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), reqB)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqB.Header.Get("Authorization"), "Credential=AKIAACCOUNTB/")
+		require.Equal(t, "token-b", reqB.Header.Get("X-Amz-Security-Token"))
+
+		// Key A enforces A's allowed_regions/allowed_services.
+		reqADenied := signedRequestWithKey(t, "PLACEHOLDERA", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err = a.TransformRequest(context.Background(), newContext(), reqADenied)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionReject, res.Action)
+		require.Equal(t, http.StatusForbidden, res.Response.StatusCode)
+
+		// Unknown key is rejected fail-closed with 403.
+		reqUnknown := signedRequestWithKey(t, "SOMEOTHERKEY", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		tctx := newContext()
+		res, err = a.TransformRequest(context.Background(), tctx, reqUnknown)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionReject, res.Action)
+		require.Equal(t, http.StatusForbidden, res.Response.StatusCode)
+		require.Equal(t, "unknown_access_key_id", tctx.DrainAnnotations()["rejected"])
+
+		// Non-matching host continues untouched.
+		reqOtherHost := signedRequestWithKey(t, "SOMEOTHERKEY", http.MethodGet, "https://example.com/", "us-east-1", "s3", nil, 1<<20)
+		res, err = a.TransformRequest(context.Background(), newContext(), reqOtherHost)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+	})
+
+	t.Run("keyed account wins over unscoped default regardless of order", func(t *testing.T) {
+		a := buildTransformWith(t, `
+accounts:
+  - access_key_id:     {type: env, var: AK_DEFAULT}
+    secret_access_key: {type: env, var: SK_DEFAULT}
+    rules:
+      - host: "*.amazonaws.com"
+  - inbound_access_key_id: PLACEHOLDERA
+    access_key_id:     {type: env, var: AK_A}
+    secret_access_key: {type: env, var: SK_A}
+    rules:
+      - host: "*.amazonaws.com"
+`, mapBuilder(srcs))
+
+		// Keyed account wins even though default is listed first.
+		reqA := signedRequestWithKey(t, "PLACEHOLDERA", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), reqA)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqA.Header.Get("Authorization"), "Credential=AKIAACCOUNTA/")
+
+		// Unlisted key falls back to the unscoped default.
+		reqOther := signedRequestWithKey(t, "ANYKEY", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err = a.TransformRequest(context.Background(), newContext(), reqOther)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqOther.Header.Get("Authorization"), "Credential=AKIADEFAULT/")
+	})
+
+	t.Run("disjoint hosts can each have their own unscoped account", func(t *testing.T) {
+		a := buildTransformWith(t, `
+accounts:
+  - access_key_id:     {type: env, var: AK_A}
+    secret_access_key: {type: env, var: SK_A}
+    rules:
+      - host: "*.amazonaws.com"
+  - access_key_id:     {type: env, var: AK_B}
+    secret_access_key: {type: env, var: SK_B}
+    rules:
+      - host: "*.r2.cloudflarestorage.com"
+`, mapBuilder(srcs))
+
+		reqAWS := signedRequestWithKey(t, "ANY", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), reqAWS)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqAWS.Header.Get("Authorization"), "Credential=AKIAACCOUNTA/")
+
+		reqR2 := signedRequestWithKey(t, "ANY", http.MethodGet, "https://acct.r2.cloudflarestorage.com/bucket/k", "auto", "s3", nil, 1<<20)
+		res, err = a.TransformRequest(context.Background(), newContext(), reqR2)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqR2.Header.Get("Authorization"), "Credential=AKIAACCOUNTB/")
+	})
+
+	t.Run("presigned URL selects matching key and rejects unknown key", func(t *testing.T) {
+		a := buildTransformWith(t, `
+accounts:
+  - inbound_access_key_id: PLACEHOLDERA
+    access_key_id:     {type: env, var: AK_A}
+    secret_access_key: {type: env, var: SK_A}
+    rules:
+      - host: "*.amazonaws.com"
+`, mapBuilder(srcs))
+
+		presigned := func(key string) *http.Request {
+			req, err := http.NewRequest(http.MethodGet, "https://bucket.s3.us-east-1.amazonaws.com/k?X-Amz-Credential="+key+"%2F20250102%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=abc", nil)
+			require.NoError(t, err)
+			req.Body = transform.NewBufferedBody(http.NoBody, 1<<20)
+			return req
+		}
+
+		reqOK := presigned("PLACEHOLDERA")
+		res, err := a.TransformRequest(context.Background(), newContext(), reqOK)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, reqOK.Header.Get("Authorization"), "Credential=AKIAACCOUNTA/")
+
+		reqBad := presigned("PLACEHOLDERB")
+		res, err = a.TransformRequest(context.Background(), newContext(), reqBad)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionReject, res.Action)
+		require.Equal(t, http.StatusForbidden, res.Response.StatusCode)
+	})
+
+	t.Run("decodes JSON config payload as delivered by control plane", func(t *testing.T) {
+		a := buildTransformWith(t, `{"accounts":[
+			{"inbound_access_key_id":"PLACEHOLDERA","access_key_id":{"type":"env","var":"AK_A"},"secret_access_key":{"type":"env","var":"SK_A"},"rules":[{"host":"*.amazonaws.com"}]},
+			{"inbound_access_key_id":"PLACEHOLDERB","access_key_id":{"type":"env","var":"AK_B"},"secret_access_key":{"type":"env","var":"SK_B"},"rules":[{"host":"*.amazonaws.com"}]}
+		]}`, mapBuilder(srcs))
+		require.Len(t, a.accounts, 2)
+
+		req := signedRequestWithKey(t, "PLACEHOLDERB", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
+		res, err := a.TransformRequest(context.Background(), newContext(), req)
+		require.NoError(t, err)
+		require.Equal(t, transform.ActionContinue, res.Action)
+		require.Contains(t, req.Header.Get("Authorization"), "Credential=AKIAACCOUNTB/")
+	})
+
+	t.Run("config validation errors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			yaml    string
+			wantErr string
+		}{
+			{
+				name: "mixing accounts and top-level fields",
+				yaml: `
+access_key_id:     {type: env, var: AK_A}
+secret_access_key: {type: env, var: SK_A}
+rules:
+  - host: "*.amazonaws.com"
+accounts:
+  - access_key_id:     {type: env, var: AK_B}
+    secret_access_key: {type: env, var: SK_B}
+    rules:
+      - host: "*.amazonaws.com"
+`,
+				wantErr: "set either accounts or top-level account fields, not both",
+			},
+			{
+				name: "duplicate inbound_access_key_id",
+				yaml: `
+accounts:
+  - inbound_access_key_id: SAME
+    access_key_id:     {type: env, var: AK_A}
+    secret_access_key: {type: env, var: SK_A}
+    rules:
+      - host: "*.amazonaws.com"
+  - inbound_access_key_id: SAME
+    access_key_id:     {type: env, var: AK_B}
+    secret_access_key: {type: env, var: SK_B}
+    rules:
+      - host: "*.amazonaws.com"
+`,
+				wantErr: "duplicate inbound_access_key_id",
+			},
+			{
+				name: "invalid character in inbound_access_key_id",
+				yaml: `
+access_key_id:     {type: env, var: AK_A}
+secret_access_key: {type: env, var: SK_A}
+inbound_access_key_id: "a/b"
+rules:
+  - host: "*.amazonaws.com"
+`,
+				wantErr: "inbound_access_key_id",
+			},
+			{
+				name: "space in inbound_access_key_id",
+				yaml: `
+access_key_id:     {type: env, var: AK_A}
+secret_access_key: {type: env, var: SK_A}
+inbound_access_key_id: "a b"
+rules:
+  - host: "*.amazonaws.com"
+`,
+				wantErr: "inbound_access_key_id",
+			},
+			{
+				name: "comma in inbound_access_key_id",
+				yaml: `
+access_key_id:     {type: env, var: AK_A}
+secret_access_key: {type: env, var: SK_A}
+inbound_access_key_id: "a,b"
+rules:
+  - host: "*.amazonaws.com"
+`,
+				wantErr: "inbound_access_key_id",
+			},
+			{
+				name: "equals in inbound_access_key_id",
+				yaml: `
+access_key_id:     {type: env, var: AK_A}
+secret_access_key: {type: env, var: SK_A}
+inbound_access_key_id: "a=b"
+rules:
+  - host: "*.amazonaws.com"
+`,
+				wantErr: "inbound_access_key_id",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var c config
+				node := yamlFromString(t, tc.yaml)
+				require.NoError(t, node.Decode(&c))
+				_, err := newFromConfig(c, slog.Default(), mapBuilder(srcs), errCredBuilder)
+				require.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestParseInboundScopeAccessKeyID(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=PLACEHOLDER/20250102/us-east-1/ec2/aws4_request, SignedHeaders=host, Signature=abc")
+	scope, err := parseInboundScope(req)
+	require.NoError(t, err)
+	require.Equal(t, "PLACEHOLDER", scope.accessKeyID)
 }
