@@ -393,7 +393,8 @@ func (r *awsSSMBuilder) fetchParameter(ctx context.Context, cfg awsSSMConfig) (s
 // triggers the fetch. On success, the value is cached for successTTL (forever
 // if successTTL is 0). On failure before any successful fetch, the error is
 // cached for failureTTL so a struggling backend isn't hammered. After a
-// successful fetch, later refresh failures serve the stale value.
+// successful fetch, later refresh failures serve the stale value and are retried
+// after failureTTL or half of successTTL, whichever is shorter.
 type cachedValue struct {
 	mu         sync.Mutex
 	name       string
@@ -430,7 +431,9 @@ func (cv *cachedValue) Get(ctx context.Context) (string, error) {
 	val, err := cv.fetch(fetchCtx)
 	if err != nil {
 		if cv.initialized {
-			cv.expiresAt = cv.now().Add(cv.successTTL / 2)
+			// failureTTL keeps a long successTTL from delaying recovery. Half
+			// the successTTL caps it, so a short one still retries promptly.
+			cv.expiresAt = cv.now().Add(min(cv.failureTTL, cv.successTTL/2))
 			if cv.logger != nil {
 				cv.logger.Warn("failed to refresh secret, serving stale value",
 					"secret", cv.name,

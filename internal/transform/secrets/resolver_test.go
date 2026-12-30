@@ -725,6 +725,66 @@ func TestCachedValue_FailureCachedForTTL(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
+func TestCachedValue_RefreshFailureRetry(t *testing.T) {
+	cases := []struct {
+		name       string
+		successTTL time.Duration
+		failureTTL time.Duration
+		retryAfter time.Duration
+	}{
+		{"long ttl retries after failure_ttl", 24 * time.Hour, time.Minute, time.Minute},
+		{"short ttl retries after half the ttl", 30 * time.Second, time.Minute, 15 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			now := time.Now()
+			cv := &cachedValue{
+				name:       "test",
+				successTTL: tc.successTTL,
+				failureTTL: tc.failureTTL,
+				now:        func() time.Time { return now },
+				fetch: func(_ context.Context) (string, error) {
+					calls++
+					switch calls {
+					case 1:
+						return "old-value", nil
+					case 2:
+						return "", fmt.Errorf("transient error")
+					default:
+						return "rotated-value", nil
+					}
+				},
+			}
+			get := func(want string, wantCalls int) {
+				t.Helper()
+				val, err := cv.Get(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, want, val)
+				require.Equal(t, wantCalls, calls)
+			}
+
+			get("old-value", 1)
+
+			// The refresh fails: the stale value is served.
+			now = now.Add(tc.successTTL)
+			get("old-value", 2)
+
+			// Just before the retry is due: still stale, no fetch.
+			now = now.Add(tc.retryAfter - time.Nanosecond)
+			get("old-value", 2)
+
+			// The retry is due: the rotated value is picked up.
+			now = now.Add(time.Nanosecond)
+			get("rotated-value", 3)
+
+			// The recovered value is cached for the full successTTL again.
+			now = now.Add(tc.successTTL - time.Nanosecond)
+			get("rotated-value", 3)
+		})
+	}
+}
+
 func TestCachedValue_FailureRecovers(t *testing.T) {
 	calls := 0
 	now := time.Now()
