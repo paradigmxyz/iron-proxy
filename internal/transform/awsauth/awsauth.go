@@ -64,15 +64,35 @@ const (
 	sigV4Algorithm = "AWS4-HMAC-SHA256"
 )
 
-type config struct {
+type accountConfig struct {
 	AccessKeyID         yaml.Node              `yaml:"access_key_id,omitempty"`
 	SecretAccessKey     yaml.Node              `yaml:"secret_access_key,omitempty"`
+	SessionToken        yaml.Node              `yaml:"session_token,omitempty"`
 	CredentialsProvider yaml.Node              `yaml:"credentials_provider,omitempty"`
+	InboundAccessKeyID  string                 `yaml:"inbound_access_key_id,omitempty"`
 	AllowedRegions      []string               `yaml:"allowed_regions,omitempty"`
 	AllowedServices     []string               `yaml:"allowed_services,omitempty"`
 	UnsignedPayload     bool                   `yaml:"unsigned_payload,omitempty"`
 	AllowChunkedBody    bool                   `yaml:"allow_chunked_body,omitempty"`
 	Rules               []hostmatch.RuleConfig `yaml:"rules"`
+}
+
+func (a accountConfig) hasAnyField() bool {
+	return !a.AccessKeyID.IsZero() ||
+		!a.SecretAccessKey.IsZero() ||
+		!a.SessionToken.IsZero() ||
+		!a.CredentialsProvider.IsZero() ||
+		a.InboundAccessKeyID != "" ||
+		len(a.AllowedRegions) > 0 ||
+		len(a.AllowedServices) > 0 ||
+		a.UnsignedPayload ||
+		a.AllowChunkedBody ||
+		len(a.Rules) > 0
+}
+
+type config struct {
+	accountConfig `yaml:",inline"`
+	Accounts      []accountConfig `yaml:"accounts,omitempty"`
 }
 
 // sourceBuilder is the signature of secrets.BuildSource, factored out so tests
@@ -90,26 +110,31 @@ const (
 	providerWorkloadIdentity = "workload_identity"
 )
 
-// AWSAuth is the transform.
-type AWSAuth struct {
-	logger           *slog.Logger
+type account struct {
 	rules            []hostmatch.Rule
+	inboundKeyID     string              // "" → default/catch-all for matching rules
 	allowedRegions   map[string]struct{} // nil → allow any
 	allowedServices  map[string]struct{} // nil → allow any
 	creds            aws.CredentialsProvider
 	unsignedPayload  bool
 	allowChunkedBody bool
-
-	now  func() time.Time
-	sign signFunc
 }
 
-// credsKind reports which kind of provider backs the transform, for telemetry.
-func (a *AWSAuth) credsKind() string {
+// credsKind reports which kind of provider backs the account, for telemetry.
+func (a *account) credsKind() string {
 	if _, ok := a.creds.(*staticSourceProvider); ok {
 		return providerStatic
 	}
 	return providerWorkloadIdentity
+}
+
+// AWSAuth is the transform.
+type AWSAuth struct {
+	logger   *slog.Logger
+	accounts []*account
+
+	now  func() time.Time
+	sign signFunc
 }
 
 func factory(cfg yaml.Node, logger *slog.Logger) (transform.Transformer, error) {
@@ -121,58 +146,40 @@ func factory(cfg yaml.Node, logger *slog.Logger) (transform.Transformer, error) 
 }
 
 func newFromConfig(c config, logger *slog.Logger, build sourceBuilder, buildCreds credentialsProviderBuilder) (*AWSAuth, error) {
-	hasStatic := !c.AccessKeyID.IsZero() || !c.SecretAccessKey.IsZero()
-	hasProvider := !c.CredentialsProvider.IsZero()
-	if hasStatic && hasProvider {
-		return nil, fmt.Errorf("aws_auth: set either access_key_id/secret_access_key or credentials_provider, not both")
-	}
-	if !hasStatic && !hasProvider {
-		return nil, fmt.Errorf("aws_auth: requires either access_key_id+secret_access_key or credentials_provider")
+	if len(c.Accounts) > 0 && c.hasAnyField() {
+		return nil, fmt.Errorf("aws_auth: set either accounts or top-level account fields, not both")
 	}
 
-	var creds aws.CredentialsProvider
-	if hasProvider {
-		p, err := buildCreds(c.CredentialsProvider, logger)
-		if err != nil {
-			return nil, fmt.Errorf("aws_auth: building credentials_provider: %w", err)
-		}
-		creds = p
-	} else {
-		if c.AccessKeyID.IsZero() {
-			return nil, fmt.Errorf("aws_auth: access_key_id is required")
-		}
-		if c.SecretAccessKey.IsZero() {
-			return nil, fmt.Errorf("aws_auth: secret_access_key is required")
-		}
-		accessKey, err := build(c.AccessKeyID, logger)
-		if err != nil {
-			return nil, fmt.Errorf("aws_auth: building access_key_id source: %w", err)
-		}
-		secretKey, err := build(c.SecretAccessKey, logger)
-		if err != nil {
-			return nil, fmt.Errorf("aws_auth: building secret_access_key source: %w", err)
-		}
-		creds = &staticSourceProvider{accessKey: accessKey, secretKey: secretKey}
+	rawAccounts := c.Accounts
+	multi := len(rawAccounts) > 0
+	if !multi {
+		rawAccounts = []accountConfig{c.accountConfig}
 	}
 
-	rules, err := hostmatch.CompileRulesAllowRequireTLS(c.Rules, "aws_auth")
-	if err != nil {
-		return nil, err
-	}
-	if len(rules) == 0 {
-		return nil, fmt.Errorf("aws_auth: at least one entry in \"rules\" is required")
+	accounts := make([]*account, 0, len(rawAccounts))
+	seenInboundKeys := make(map[string]struct{}, len(rawAccounts))
+	for i, ac := range rawAccounts {
+		acc, err := buildAccount(ac, logger, build, buildCreds)
+		if err != nil {
+			if multi {
+				return nil, fmt.Errorf("aws_auth: accounts[%d]: %w", i, err)
+			}
+			return nil, fmt.Errorf("aws_auth: %w", err)
+		}
+		if acc.inboundKeyID != "" {
+			if _, dup := seenInboundKeys[acc.inboundKeyID]; dup {
+				return nil, fmt.Errorf("aws_auth: accounts[%d]: duplicate inbound_access_key_id %q", i, acc.inboundKeyID)
+			}
+			seenInboundKeys[acc.inboundKeyID] = struct{}{}
+		}
+		accounts = append(accounts, acc)
 	}
 
 	signer := v4.NewSigner()
 	return &AWSAuth{
-		logger:           logger,
-		rules:            rules,
-		allowedRegions:   buildAllowSet(c.AllowedRegions),
-		allowedServices:  buildAllowSet(c.AllowedServices),
-		creds:            creds,
-		unsignedPayload:  c.UnsignedPayload,
-		allowChunkedBody: c.AllowChunkedBody,
-		now:              time.Now,
+		logger:   logger,
+		accounts: accounts,
+		now:      time.Now,
 		sign: func(ctx context.Context, creds aws.Credentials, req *http.Request, payloadHash, service, region string, signingTime time.Time) error {
 			return signer.SignHTTP(ctx, creds, req, payloadHash, service, region, signingTime, func(options *v4.SignerOptions) {
 				// S3 signs the already-escaped object path without a second URI
@@ -183,11 +190,76 @@ func newFromConfig(c config, logger *slog.Logger, build sourceBuilder, buildCred
 	}, nil
 }
 
-// staticSourceProvider adapts two secrets.Source values into an
+func buildAccount(c accountConfig, logger *slog.Logger, build sourceBuilder, buildCreds credentialsProviderBuilder) (*account, error) {
+	hasStatic := !c.AccessKeyID.IsZero() || !c.SecretAccessKey.IsZero() || !c.SessionToken.IsZero()
+	hasProvider := !c.CredentialsProvider.IsZero()
+	if hasStatic && hasProvider {
+		return nil, fmt.Errorf("set either access_key_id/secret_access_key or credentials_provider, not both")
+	}
+	if !hasStatic && !hasProvider {
+		return nil, fmt.Errorf("requires either access_key_id+secret_access_key or credentials_provider")
+	}
+
+	var creds aws.CredentialsProvider
+	if hasProvider {
+		p, err := buildCreds(c.CredentialsProvider, logger)
+		if err != nil {
+			return nil, fmt.Errorf("building credentials_provider: %w", err)
+		}
+		creds = p
+	} else {
+		if c.AccessKeyID.IsZero() {
+			return nil, fmt.Errorf("access_key_id is required")
+		}
+		if c.SecretAccessKey.IsZero() {
+			return nil, fmt.Errorf("secret_access_key is required")
+		}
+		accessKey, err := build(c.AccessKeyID, logger)
+		if err != nil {
+			return nil, fmt.Errorf("building access_key_id source: %w", err)
+		}
+		secretKey, err := build(c.SecretAccessKey, logger)
+		if err != nil {
+			return nil, fmt.Errorf("building secret_access_key source: %w", err)
+		}
+		p := &staticSourceProvider{accessKey: accessKey, secretKey: secretKey}
+		if !c.SessionToken.IsZero() {
+			p.sessionToken, err = build(c.SessionToken, logger)
+			if err != nil {
+				return nil, fmt.Errorf("building session_token source: %w", err)
+			}
+		}
+		creds = p
+	}
+	if strings.ContainsAny(c.InboundAccessKeyID, "/ ,=\t\r\n") {
+		return nil, fmt.Errorf("inbound_access_key_id %q contains a character that cannot appear in an access key id", c.InboundAccessKeyID)
+	}
+
+	rules, err := hostmatch.CompileRulesAllowRequireTLS(c.Rules, "aws_auth")
+	if err != nil {
+		return nil, err
+	}
+	if len(rules) == 0 {
+		return nil, fmt.Errorf("at least one entry in \"rules\" is required")
+	}
+
+	return &account{
+		rules:            rules,
+		inboundKeyID:     c.InboundAccessKeyID,
+		allowedRegions:   buildAllowSet(c.AllowedRegions),
+		allowedServices:  buildAllowSet(c.AllowedServices),
+		creds:            creds,
+		unsignedPayload:  c.UnsignedPayload,
+		allowChunkedBody: c.AllowChunkedBody,
+	}, nil
+}
+
+// staticSourceProvider adapts secrets.Source values into an
 // aws.CredentialsProvider. The sources do their own TTL caching.
 type staticSourceProvider struct {
-	accessKey secrets.Source
-	secretKey secrets.Source
+	accessKey    secrets.Source
+	secretKey    secrets.Source
+	sessionToken secrets.Source // optional, for temporary credentials
 }
 
 func (p *staticSourceProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
@@ -199,9 +271,19 @@ func (p *staticSourceProvider) Retrieve(ctx context.Context) (aws.Credentials, e
 	if err != nil {
 		return aws.Credentials{}, fmt.Errorf("secret_access_key: %w", err)
 	}
+	var st string
+	if p.sessionToken != nil {
+		if st, err = p.sessionToken.Get(ctx); err != nil {
+			return aws.Credentials{}, fmt.Errorf("session_token: %w", err)
+		}
+		if st == "" {
+			return aws.Credentials{}, errors.New("session_token: empty value")
+		}
+	}
 	return aws.Credentials{
 		AccessKeyID:     ak,
 		SecretAccessKey: sk,
+		SessionToken:    st,
 		Source:          "iron-proxy aws_auth static",
 	}, nil
 }
@@ -236,7 +318,13 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
 
-	if !hostmatch.MatchAnyRule(a.rules, req) {
+	var matched []*account
+	for _, acc := range a.accounts {
+		if hostmatch.MatchAnyRule(acc.rules, req) {
+			matched = append(matched, acc)
+		}
+	}
+	if len(matched) == 0 {
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
 
@@ -250,8 +338,20 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 		}, nil
 	}
 
-	if a.allowedRegions != nil {
-		if _, ok := a.allowedRegions[scope.region]; !ok {
+	acc := selectAccount(matched, scope.accessKeyID)
+	if acc == nil {
+		tctx.Annotate("rejected", "unknown_access_key_id")
+		return &transform.TransformResult{
+			Action:   transform.ActionReject,
+			Response: errorResponse(req, http.StatusForbidden, "unknown_access_key_id"),
+		}, nil
+	}
+	if acc.inboundKeyID != "" {
+		tctx.Annotate("inbound_access_key_id", acc.inboundKeyID)
+	}
+
+	if acc.allowedRegions != nil {
+		if _, ok := acc.allowedRegions[scope.region]; !ok {
 			tctx.Annotate("rejected", "region_not_allowed")
 			tctx.Annotate("region", scope.region)
 			return &transform.TransformResult{
@@ -260,8 +360,8 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 			}, nil
 		}
 	}
-	if a.allowedServices != nil {
-		if _, ok := a.allowedServices[scope.service]; !ok {
+	if acc.allowedServices != nil {
+		if _, ok := acc.allowedServices[scope.service]; !ok {
 			tctx.Annotate("rejected", "service_not_allowed")
 			tctx.Annotate("service", scope.service)
 			return &transform.TransformResult{
@@ -271,19 +371,21 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 		}
 	}
 
-	creds, err := a.creds.Retrieve(ctx)
+	creds, err := acc.creds.Retrieve(ctx)
 	if err != nil {
-		return a.rejectCredentialUnavailable(tctx, req, a.credsKind(), err), nil
+		return a.rejectCredentialUnavailable(tctx, req, acc.credsKind(), err), nil
 	}
 
-	payloadHash, reject := a.payloadHash(tctx, req)
+	payloadHash, reject := a.payloadHash(tctx, acc, req)
 	if reject != nil {
 		return reject, nil
 	}
 
-	// Strip the inbound placeholder signature so SignHTTP produces a fresh,
-	// untainted signature using only the headers we want signed.
+	// Strip the inbound placeholder signature (headers and any pre-signed URL
+	// query params) so SignHTTP produces a fresh, untainted signature without
+	// leaving conflicting query-string credentials on the wire.
 	stripInboundSignatureHeaders(req)
+	stripInboundSignatureQueryParams(req)
 	// Hop-by-hop headers never reach the upstream (the outbound transport
 	// drops them), so signing them would produce a signature the upstream
 	// cannot verify.
@@ -316,11 +418,29 @@ func (a *AWSAuth) TransformResponse(context.Context, *transform.TransformContext
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
 }
 
-// credentialScope is the (region, service) pair extracted from an inbound
-// SigV4 signature.
+// selectAccount picks the host-matched account for an inbound access key id.
+// An exact inbound_access_key_id match always wins over an unscoped default
+// account, regardless of list order.
+func selectAccount(matched []*account, accessKeyID string) *account {
+	var fallback *account
+	for _, acc := range matched {
+		if acc.inboundKeyID != "" {
+			if acc.inboundKeyID == accessKeyID {
+				return acc
+			}
+		} else if fallback == nil {
+			fallback = acc
+		}
+	}
+	return fallback
+}
+
+// credentialScope is the access key id and (region, service) pair extracted
+// from an inbound SigV4 signature.
 type credentialScope struct {
-	region  string
-	service string
+	accessKeyID string
+	region      string
+	service     string
 }
 
 var errNoSigV4 = errors.New("request has no SigV4 signature (no Authorization header or X-Amz-Credential query param)")
@@ -366,7 +486,7 @@ func parseCredentialPath(cred string) (credentialScope, error) {
 	if parts[2] == "" || parts[3] == "" {
 		return credentialScope{}, fmt.Errorf("malformed credential scope %q: empty region or service", cred)
 	}
-	return credentialScope{region: parts[2], service: parts[3]}, nil
+	return credentialScope{accessKeyID: parts[0], region: parts[2], service: parts[3]}, nil
 }
 
 // stripInboundSignatureHeaders removes every header SignHTTP is going to
@@ -378,6 +498,37 @@ func stripInboundSignatureHeaders(req *http.Request) {
 	req.Header.Del("X-Amz-Date")
 	req.Header.Del("X-Amz-Security-Token")
 	req.Header.Del("X-Amz-Content-Sha256")
+}
+
+var sigV4QueryParams = map[string]struct{}{
+	"x-amz-algorithm":      {},
+	"x-amz-credential":     {},
+	"x-amz-date":           {},
+	"x-amz-expires":        {},
+	"x-amz-signedheaders":  {},
+	"x-amz-signature":      {},
+	"x-amz-security-token": {},
+}
+
+// stripInboundSignatureQueryParams removes SigV4 query-string authentication
+// parameters from a pre-signed URL so header re-signing does not send
+// conflicting header and query credentials upstream. Non-auth query parameters
+// are preserved, and requests without SigV4 query parameters are untouched.
+func stripInboundSignatureQueryParams(req *http.Request) {
+	if req.URL == nil || req.URL.RawQuery == "" {
+		return
+	}
+	q := req.URL.Query()
+	changed := false
+	for k := range q {
+		if _, ok := sigV4QueryParams[strings.ToLower(k)]; ok {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if changed {
+		req.URL.RawQuery = q.Encode()
+	}
 }
 
 // hopByHopHeaders are the RFC 9110 section 7.6.1 connection-specific headers,
@@ -418,8 +569,8 @@ func stripHopByHopHeaders(req *http.Request) {
 // hmac_sign's body-verification policy: a truncated body or (by default) a
 // chunked body produces a clean proxy-side rejection rather than a request
 // the upstream will reject with an opaque "signature mismatch" error.
-func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, req *http.Request) (string, *transform.TransformResult) {
-	if a.unsignedPayload {
+func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, acc *account, req *http.Request) (string, *transform.TransformResult) {
+	if acc.unsignedPayload {
 		return unsignedPayload, nil
 	}
 
@@ -454,13 +605,13 @@ func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, req *http.Reques
 			Action:   transform.ActionReject,
 			Response: errorResponse(req, http.StatusRequestEntityTooLarge, "body_truncated"),
 		}
-	case req.ContentLength < 0 && !a.allowChunkedBody:
+	case req.ContentLength < 0 && !acc.allowChunkedBody:
 		tctx.Annotate("rejected", "chunked_body_not_allowed")
 		return "", &transform.TransformResult{
 			Action:   transform.ActionReject,
 			Response: errorResponse(req, http.StatusBadRequest, "chunked_body_not_allowed"),
 		}
-	case req.ContentLength < 0 && a.allowChunkedBody:
+	case req.ContentLength < 0 && acc.allowChunkedBody:
 		a.logger.Warn("aws_auth signing chunked request body without length verification",
 			"host", hostmatch.StripPort(req.Host),
 			"path", req.URL.Path,
