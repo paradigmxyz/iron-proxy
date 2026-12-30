@@ -146,7 +146,7 @@ func factory(cfg yaml.Node, logger *slog.Logger) (transform.Transformer, error) 
 }
 
 func newFromConfig(c config, logger *slog.Logger, build sourceBuilder, buildCreds credentialsProviderBuilder) (*AWSAuth, error) {
-	if len(c.Accounts) > 0 && c.accountConfig.hasAnyField() {
+	if len(c.Accounts) > 0 && c.hasAnyField() {
 		return nil, fmt.Errorf("aws_auth: set either accounts or top-level account fields, not both")
 	}
 
