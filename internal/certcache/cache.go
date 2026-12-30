@@ -27,11 +27,47 @@ type inflightCert struct {
 	err  error
 }
 
+// KeyAlgorithm is the key algorithm used for generated leaf certificates.
+type KeyAlgorithm string
+
+const (
+	// KeyAlgorithmECDSAP256 generates P-256 (prime256v1) leaf keys. Default.
+	KeyAlgorithmECDSAP256 KeyAlgorithm = "ecdsa-p256"
+	// KeyAlgorithmECDSAP384 generates P-384 (secp384r1) leaf keys.
+	KeyAlgorithmECDSAP384 KeyAlgorithm = "ecdsa-p384"
+)
+
+// ParseKeyAlgorithm parses a leaf key algorithm name. An empty string selects
+// the default, KeyAlgorithmECDSAP256.
+func ParseKeyAlgorithm(s string) (KeyAlgorithm, error) {
+	switch KeyAlgorithm(s) {
+	case "", KeyAlgorithmECDSAP256:
+		return KeyAlgorithmECDSAP256, nil
+	case KeyAlgorithmECDSAP384:
+		return KeyAlgorithmECDSAP384, nil
+	default:
+		return "", fmt.Errorf("unsupported leaf key algorithm %q (use %s or %s)", s, KeyAlgorithmECDSAP256, KeyAlgorithmECDSAP384)
+	}
+}
+
+// curve returns the elliptic curve for the algorithm.
+func (a KeyAlgorithm) curve() (elliptic.Curve, error) {
+	switch a {
+	case KeyAlgorithmECDSAP256:
+		return elliptic.P256(), nil
+	case KeyAlgorithmECDSAP384:
+		return elliptic.P384(), nil
+	default:
+		return nil, fmt.Errorf("unsupported leaf key algorithm %q (use %s or %s)", a, KeyAlgorithmECDSAP256, KeyAlgorithmECDSAP384)
+	}
+}
+
 // Cache generates and caches per-domain TLS leaf certificates signed by a CA.
 type Cache struct {
 	caCert     *x509.Certificate
 	caKey      crypto.Signer
 	leafExpiry time.Duration
+	leafCurve  elliptic.Curve
 
 	mu       sync.Mutex
 	cache    *expirable.LRU[string, *tls.Certificate]
@@ -40,24 +76,35 @@ type Cache struct {
 }
 
 // New creates a Cache that loads the CA certificate and key from the given paths.
-func New(caCertPath, caKeyPath string, maxSize int, leafExpiry time.Duration) (*Cache, error) {
+// keyAlgorithm selects the leaf certificate key algorithm; the empty value
+// selects KeyAlgorithmECDSAP256.
+func New(caCertPath, caKeyPath string, maxSize int, leafExpiry time.Duration, keyAlgorithm KeyAlgorithm) (*Cache, error) {
 	caCert, caKey, err := loadCA(caCertPath, caKeyPath)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewFromCA(caCert, caKey, maxSize, leafExpiry)
+	return NewFromCA(caCert, caKey, maxSize, leafExpiry, keyAlgorithm)
 }
 
 // NewFromCA creates a Cache directly from an already-loaded CA cert and key.
 // Returns an error if the certificate is not a valid CA (missing IsCA or
-// KeyUsageCertSign).
-func NewFromCA(caCert *x509.Certificate, caKey crypto.Signer, maxSize int, leafExpiry time.Duration) (*Cache, error) {
+// KeyUsageCertSign) or if keyAlgorithm is not supported. The empty
+// keyAlgorithm selects KeyAlgorithmECDSAP256.
+func NewFromCA(caCert *x509.Certificate, caKey crypto.Signer, maxSize int, leafExpiry time.Duration, keyAlgorithm KeyAlgorithm) (*Cache, error) {
 	if !caCert.IsCA {
 		return nil, fmt.Errorf("certificate is not a CA (BasicConstraints.IsCA is false)")
 	}
 	if caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, fmt.Errorf("CA certificate missing KeyUsageCertSign")
+	}
+
+	if keyAlgorithm == "" {
+		keyAlgorithm = KeyAlgorithmECDSAP256
+	}
+	leafCurve, err := keyAlgorithm.curve()
+	if err != nil {
+		return nil, err
 	}
 
 	cache := expirable.NewLRU[string, *tls.Certificate](maxSize, nil, leafExpiry)
@@ -67,6 +114,7 @@ func NewFromCA(caCert *x509.Certificate, caKey crypto.Signer, maxSize int, leafE
 		caCert:     caCert,
 		caKey:      caKey,
 		leafExpiry: leafExpiry,
+		leafCurve:  leafCurve,
 		cache:      cache,
 		inflight:   make(map[string]*inflightCert),
 		mintSem:    make(chan struct{}, maxConcurrentMints),
@@ -130,7 +178,7 @@ func (c *Cache) Len() int {
 }
 
 func (c *Cache) generate(domain string) (*tls.Certificate, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(c.leafCurve, rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating key: %w", err)
 	}

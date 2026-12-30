@@ -98,6 +98,12 @@ tls:
   ca_key: "/etc/iron-proxy/ca.key"
   cert_cache_size: 1000
   leaf_cert_expiry_hours: 72
+  # leaf_key_algorithm selects the key algorithm for generated leaf
+  # certificates: "ecdsa-p256" (default) or "ecdsa-p384". The leaf key is
+  # independent of the CA key: a P-384 CA still signs P-256 leaf keys unless
+  # this is set to "ecdsa-p384". Equivalent env override:
+  # IRON_TLS_LEAF_KEY_ALGORITHM.
+  leaf_key_algorithm: "ecdsa-p256"
 
 # Transform configuration
 transforms:

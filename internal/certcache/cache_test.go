@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -25,8 +26,13 @@ import (
 
 func generateTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
+	return generateTestCAOnCurve(t, elliptic.P256())
+}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+func generateTestCAOnCurve(t *testing.T, curve elliptic.Curve) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(curve, rand.Reader)
 	require.NoError(t, err)
 
 	template := &x509.Certificate{
@@ -50,7 +56,12 @@ func generateTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
 
 func newTestCache(t *testing.T, caCert *x509.Certificate, caKey crypto.Signer, maxSize int) *Cache {
 	t.Helper()
-	c, err := NewFromCA(caCert, caKey, maxSize, 72*time.Hour)
+	return newTestCacheWithKeyAlgorithm(t, caCert, caKey, maxSize, KeyAlgorithmECDSAP256)
+}
+
+func newTestCacheWithKeyAlgorithm(t *testing.T, caCert *x509.Certificate, caKey crypto.Signer, maxSize int, keyAlgorithm KeyAlgorithm) *Cache {
+	t.Helper()
+	c, err := NewFromCA(caCert, caKey, maxSize, 72*time.Hour, keyAlgorithm)
 	require.NoError(t, err)
 	return c
 }
@@ -73,7 +84,7 @@ func TestNewFromCA_RejectsNonCA(t *testing.T) {
 	cert, err := x509.ParseCertificate(certDER)
 	require.NoError(t, err)
 
-	_, err = NewFromCA(cert, key, 10, 72*time.Hour)
+	_, err = NewFromCA(cert, key, 10, 72*time.Hour, KeyAlgorithmECDSAP256)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not a CA")
 }
@@ -97,9 +108,124 @@ func TestNewFromCA_RejectsMissingCertSign(t *testing.T) {
 	cert, err := x509.ParseCertificate(certDER)
 	require.NoError(t, err)
 
-	_, err = NewFromCA(cert, key, 10, 72*time.Hour)
+	_, err = NewFromCA(cert, key, 10, 72*time.Hour, KeyAlgorithmECDSAP256)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "KeyUsageCertSign")
+}
+
+func TestNewFromCA_RejectsUnknownKeyAlgorithm(t *testing.T) {
+	caCert, caKey := generateTestCA(t)
+
+	_, err := NewFromCA(caCert, caKey, 10, 72*time.Hour, KeyAlgorithm("ecdsa-p521"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unsupported leaf key algorithm")
+	require.Contains(t, err.Error(), "ecdsa-p521")
+}
+
+func TestParseKeyAlgorithm(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    KeyAlgorithm
+		wantErr string
+	}{
+		{name: "empty selects default", input: "", want: KeyAlgorithmECDSAP256},
+		{name: "p256", input: "ecdsa-p256", want: KeyAlgorithmECDSAP256},
+		{name: "p384", input: "ecdsa-p384", want: KeyAlgorithmECDSAP384},
+		{name: "unknown name", input: "ecdsa-p521", wantErr: "unsupported leaf key algorithm"},
+		{name: "unknown format", input: "P-384", wantErr: "unsupported leaf key algorithm"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseKeyAlgorithm(tc.input)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestGetOrCreate_LeafKeyAlgorithm(t *testing.T) {
+	tests := []struct {
+		name          string
+		keyAlgorithm  KeyAlgorithm
+		wantCurveName string
+		wantBitSize   int
+	}{
+		{name: "default (empty)", keyAlgorithm: "", wantCurveName: "P-256", wantBitSize: 256},
+		{name: "ecdsa-p256", keyAlgorithm: KeyAlgorithmECDSAP256, wantCurveName: "P-256", wantBitSize: 256},
+		{name: "ecdsa-p384", keyAlgorithm: KeyAlgorithmECDSAP384, wantCurveName: "P-384", wantBitSize: 384},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			caCert, caKey := generateTestCA(t)
+			c := newTestCacheWithKeyAlgorithm(t, caCert, caKey, 10, tc.keyAlgorithm)
+
+			cert, err := c.GetOrCreate("example.com")
+			require.NoError(t, err)
+			require.NotNil(t, cert.Leaf)
+
+			pub, ok := cert.Leaf.PublicKey.(*ecdsa.PublicKey)
+			require.True(t, ok, "leaf public key is not ECDSA")
+			require.Equal(t, tc.wantCurveName, pub.Curve.Params().Name)
+			require.Equal(t, tc.wantBitSize, pub.Curve.Params().BitSize)
+
+			priv, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
+			require.True(t, ok, "leaf private key is not ECDSA")
+			require.Equal(t, tc.wantCurveName, priv.Curve.Params().Name)
+
+			// The leaf must still verify against the CA regardless of key curve.
+			pool := x509.NewCertPool()
+			pool.AddCert(caCert)
+			_, err = cert.Leaf.Verify(x509.VerifyOptions{
+				DNSName: "example.com",
+				Roots:   pool,
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestGetOrCreate_P384LeafWithP384CA covers the P-384 CA setup from the
+// feature request: the leaf is signed with ecdsa-with-SHA384 and its own key
+// must be P-384 rather than prime256v1.
+func TestGetOrCreate_P384LeafWithP384CA(t *testing.T) {
+	caCert, caKey := generateTestCAOnCurve(t, elliptic.P384())
+	c := newTestCacheWithKeyAlgorithm(t, caCert, caKey, 10, KeyAlgorithmECDSAP384)
+
+	cert, err := c.GetOrCreate("example.com")
+	require.NoError(t, err)
+	require.Equal(t, x509.ECDSAWithSHA384, cert.Leaf.SignatureAlgorithm)
+
+	pub, ok := cert.Leaf.PublicKey.(*ecdsa.PublicKey)
+	require.True(t, ok, "leaf public key is not ECDSA")
+	require.Equal(t, "P-384", pub.Curve.Params().Name)
+
+	// The generated certificate must be usable for a real TLS handshake.
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, serverConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	serverErr := make(chan error, 1)
+	go func() {
+		srv := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{*cert}})
+		serverErr <- srv.Handshake()
+	}()
+	client := tls.Client(clientConn, &tls.Config{RootCAs: pool, ServerName: "example.com"})
+	require.NoError(t, client.Handshake())
+	require.NoError(t, <-serverErr)
 }
 
 func writeTestCA(t *testing.T, dir string, cert *x509.Certificate, certDER []byte, keyPEM []byte) (string, string) {
@@ -518,7 +644,7 @@ func TestGetOrCreate_BoundsConcurrentGeneration(t *testing.T) {
 		delay:     15 * time.Millisecond,
 	}
 
-	c, err := NewFromCA(caCert, countingSigner, 100, 24*time.Hour)
+	c, err := NewFromCA(caCert, countingSigner, 100, 24*time.Hour, KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 	c.mintSem = make(chan struct{}, 2)
 

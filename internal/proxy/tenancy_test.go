@@ -162,7 +162,7 @@ func startTenancyProxy(t *testing.T) *tenancyFixture {
 	t.Cleanup(upstream.Close)
 
 	caCert, caKey := generateTestCA(t)
-	certs, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	certs, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 	cache := tenancy.New(tenancy.Options{
 		Verifier:          tenancy.NewVerifier([]ed25519.PublicKey{public}, tenancyIssuer, tenancyAudience),
