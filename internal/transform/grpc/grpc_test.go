@@ -622,3 +622,18 @@ func TestSendResponseBody_OversizeFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestProtoToHeaders_CanonicalizesKeys(t *testing.T) {
+	got := protoToHeaders(map[string]*transformv1.HeaderValues{
+		"x-id-token": {Values: []string{"first"}},
+		"X-ID-TOKEN": {Values: []string{"second"}},
+	})
+	_, hasLower := got["x-id-token"]
+	require.False(t, hasLower)
+	_, hasUpper := got["X-ID-TOKEN"]
+	require.False(t, hasUpper)
+	require.ElementsMatch(t, []string{"first", "second"}, got.Values("X-Id-Token"))
+
+	got.Del("X-Id-Token")
+	require.Empty(t, got)
+}

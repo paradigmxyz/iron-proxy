@@ -404,7 +404,9 @@ func protoToHeaders(h map[string]*transformv1.HeaderValues) http.Header {
 	}
 	out := make(http.Header, len(h))
 	for k, vs := range h {
-		out[k] = vs.GetValues()
+		for _, v := range vs.GetValues() {
+			out.Add(k, v)
+		}
 	}
 	return out
 }
