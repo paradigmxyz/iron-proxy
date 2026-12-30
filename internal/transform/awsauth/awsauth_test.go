@@ -765,11 +765,13 @@ accounts:
 
 		// Key B routes to account B and respects B's gates, not A's.
 		reqB := signedRequestWithKey(t, "PLACEHOLDERB", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)
-		res, err := a.TransformRequest(context.Background(), newContext(), reqB)
+		tctxB := newContext()
+		res, err := a.TransformRequest(context.Background(), tctxB, reqB)
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionContinue, res.Action)
 		require.Contains(t, reqB.Header.Get("Authorization"), "Credential=AKIAACCOUNTB/")
 		require.Equal(t, "token-b", reqB.Header.Get("X-Amz-Security-Token"))
+		require.Equal(t, "PLACEHOLDERB", tctxB.DrainAnnotations()["inbound_access_key_id"])
 
 		// Key A enforces A's allowed_regions/allowed_services.
 		reqADenied := signedRequestWithKey(t, "PLACEHOLDERA", http.MethodGet, route53URL, "us-east-1", "route53", nil, 1<<20)

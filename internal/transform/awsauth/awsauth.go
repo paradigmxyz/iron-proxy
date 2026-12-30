@@ -346,6 +346,9 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 			Response: errorResponse(req, http.StatusForbidden, "unknown_access_key_id"),
 		}, nil
 	}
+	if acc.inboundKeyID != "" {
+		tctx.Annotate("inbound_access_key_id", acc.inboundKeyID)
+	}
 
 	if acc.allowedRegions != nil {
 		if _, ok := acc.allowedRegions[scope.region]; !ok {
