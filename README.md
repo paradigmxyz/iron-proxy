@@ -238,10 +238,45 @@ Transforms run in order. Built-in transforms:
 | `aws_auth`     | Re-signs inbound SigV4 requests with real AWS credentials the sandbox never sees.                                       |
 | `gcp_auth`     | Injects a GCP OAuth2 access token, minted from a service-account key or from workload identity (ADC).                   |
 | `gcp_id_token` | Mints Google-signed OIDC ID tokens for audience-authenticated targets (Cloud Run, IAP, API Gateway).                    |
+| `spiffe_jwt_svid` | Resolves a Kubernetes pod's source IP to a SPIRE Delegated Identity JWT-SVID and injects it as a header (never exposed to the workload). |
 
 The transforms without a dedicated section below are documented as
 copy-pasteable blocks in
 [`iron-proxy.example.yaml`](iron-proxy.example.yaml).
+
+### SPIFFE JWT-SVID (`spiffe_jwt_svid`)
+
+`spiffe_jwt_svid` lets Kubernetes workloads authenticate to internal upstreams
+without ever holding their own SPIFFE credentials. On each matching MITM
+request, iron-proxy maps the connection's source IP to a single `Running`,
+non-terminating, non-`hostNetwork` pod in the configured namespaces, fetches a
+short-lived JWT-SVID scoped to the route's audience via the local SPIRE agent's
+Delegated Identity API (`k8s:pod-uid:<uid>`), and injects it as
+`Bearer <jwt-svid>` into the configured header (default `X-Spiffe-Jwt-Svid`).
+Any client-supplied copy of the header is stripped on every request, matching
+or not, and any reflected copy in upstream response headers is stripped before
+returning to the workload.
+
+**Trust model & deployment requirements:**
+- **Source IP authenticity:** Identity depends on the connection's source IP.
+  The cluster CNI must prevent pod IP spoofing, there must be no SNAT between
+  workload pods and iron-proxy, and `kubernetes.cache_ttl` (default `2s`, max
+  `5s`) must stay shorter than your CNI's IP reuse cooldown. Lookups match the
+  pod's primary IP (`status.podIP`).
+- **Node placement & SPIRE:** Run iron-proxy on the same node as the workload
+  pods (typically a DaemonSet) with the SPIRE agent admin socket mounted, and
+  list iron-proxy's SPIFFE ID in the SPIRE agent's `authorized_delegates`.
+  Registration entries must be matchable by `k8s:pod-uid:<uid>` alone.
+- **Minimal Kubernetes RBAC:** Grant iron-proxy's ServiceAccount `list` on
+  `pods` scoped to the configured `kubernetes.namespaces` (queries use
+  `resourceVersion=0` against the API server watch cache).
+- **Staged rollouts:** Use `mode: observe` to strip forged headers and annotate
+  audit logs without blocking requests while migrating workloads. Set
+  `wait: 6s` (up to `15s`) to tolerate SPIRE entry propagation delay for newly
+  created pods.
+
+See [`iron-proxy.example.yaml`](iron-proxy.example.yaml) for a full config
+block.
 
 ## Configuration
 
