@@ -3,6 +3,7 @@ package transform
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +92,41 @@ func TestPipeline_RequestRejectShortCircuits(t *testing.T) {
 	require.Equal(t, 0, t2.reqCalls)
 	require.Len(t, traces, 1)
 	require.Equal(t, ActionReject, traces[0].Action)
+}
+
+func TestPipeline_RejectNamesTheTransform(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action TransformAction
+	}{
+		{"allowlist", ActionReject},
+		{"secrets", ActionStub},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewPipeline([]Transformer{&stubTransform{
+				name:      tc.name,
+				reqResult: &TransformResult{Action: tc.action},
+				resResult: &TransformResult{Action: tc.action},
+			}}, BodyLimits{}, testLogger())
+			req := httptest.NewRequest("GET", "http://example.com/", nil)
+			wrapBody(req)
+			var traces []TransformTrace
+			resp, err := p.ProcessRequest(context.Background(), &TransformContext{}, req, &traces)
+			require.NoError(t, err)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "rejected by "+tc.name+"\n", string(got))
+			require.Equal(t, int64(len(got)), resp.ContentLength)
+			require.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+
+			upstream := &http.Response{StatusCode: http.StatusOK, Body: NewBufferedBody(http.NoBody, 0)}
+			resp, err = p.ProcessResponse(context.Background(), &TransformContext{}, req, upstream, &traces)
+			require.NoError(t, err)
+			got, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "rejected by "+tc.name+"\n", string(got))
+		})
+	}
 }
 
 func TestPipeline_RequestRejectCustomResponse(t *testing.T) {
