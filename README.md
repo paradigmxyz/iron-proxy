@@ -784,6 +784,10 @@ control the maximum buffer sizes:
 - **`max_request_body_bytes`** (default: `1048576` / 1 MiB): caps how much of
   the request body is buffered for transforms. Data beyond this limit is
   truncated from the transform's perspective but still forwarded to upstream.
+  `hmac_sign` and `aws_auth` sign the whole body, so they reject a larger one
+  with a 413 instead, and a chunked body of any size with a 400 unless
+  `allow_chunked_body: true`. Neither applies to `aws_auth` with
+  `unsigned_payload: true`.
 - **`max_response_body_bytes`** (default: `0` / uncapped): caps how much of
   the response body is buffered. Set to `0` to buffer the full response, which
   is the right default for most workloads (e.g., npm packages, model weights).

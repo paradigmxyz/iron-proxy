@@ -17,11 +17,11 @@
 //     agent should never see.
 //
 // Like hmac_sign, this requires MITM mode: sni-only mode has no method, path,
-// or body to sign. A truncated body would produce an invalid signature, so
-// bodies shorter than Content-Length and chunked bodies are rejected by
-// default; set allow_chunked_body: true to opt out of the chunked check, or
-// unsigned_payload: true to sign without buffering the body at all (S3
-// streaming uploads, etc.).
+// or body to sign. Only a complete body can be signed, so a body longer than
+// the proxy's global max_request_body_bytes and by default any chunked body are
+// rejected. Set allow_chunked_body: true to sign chunked bodies up to that
+// limit, or unsigned_payload: true to sign without buffering the body at all
+// (S3 streaming uploads, etc.).
 package awsauth
 
 import (
@@ -30,7 +30,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/textproto"
@@ -567,8 +566,8 @@ func stripHopByHopHeaders(req *http.Request) {
 // payloadHash returns the SHA-256 hex hash of the request body, or the
 // UNSIGNED-PAYLOAD sentinel when unsigned_payload is set. It reuses
 // hmac_sign's body-verification policy: a truncated body or (by default) a
-// chunked body produces a clean proxy-side rejection rather than a request
-// the upstream will reject with an opaque "signature mismatch" error.
+// chunked body is rejected rather than forwarded in part with a valid
+// signature.
 func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, acc *account, req *http.Request) (string, *transform.TransformResult) {
 	if acc.unsignedPayload {
 		return unsignedPayload, nil
@@ -586,7 +585,7 @@ func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, acc *account, re
 		return emptyPayloadSHA256, nil
 	}
 
-	body, err := io.ReadAll(req.Body)
+	body, truncated, err := transform.RequireBufferedBody(req.Body).ReadComplete()
 	if err != nil {
 		tctx.Annotate("rejected", "body_read_failed")
 		tctx.Annotate("error", err.Error())
@@ -597,19 +596,19 @@ func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, acc *account, re
 	}
 
 	switch {
-	case req.ContentLength >= 0 && int64(len(body)) < req.ContentLength:
+	case req.ContentLength < 0 && !acc.allowChunkedBody:
+		tctx.Annotate("rejected", "chunked_body_not_allowed")
+		return "", &transform.TransformResult{
+			Action:   transform.ActionReject,
+			Response: errorResponse(req, http.StatusBadRequest, "chunked_body_not_allowed"),
+		}
+	case truncated:
 		tctx.Annotate("rejected", "body_truncated")
 		tctx.Annotate("content_length", req.ContentLength)
 		tctx.Annotate("buffered_length", len(body))
 		return "", &transform.TransformResult{
 			Action:   transform.ActionReject,
 			Response: errorResponse(req, http.StatusRequestEntityTooLarge, "body_truncated"),
-		}
-	case req.ContentLength < 0 && !acc.allowChunkedBody:
-		tctx.Annotate("rejected", "chunked_body_not_allowed")
-		return "", &transform.TransformResult{
-			Action:   transform.ActionReject,
-			Response: errorResponse(req, http.StatusBadRequest, "chunked_body_not_allowed"),
 		}
 	case req.ContentLength < 0 && acc.allowChunkedBody:
 		a.logger.Warn("aws_auth signing chunked request body without length verification",

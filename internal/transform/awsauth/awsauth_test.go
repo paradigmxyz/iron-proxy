@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -577,6 +578,78 @@ rules:
 		require.Equal(t, transform.ActionReject, res.Action)
 		require.Equal(t, http.StatusBadGateway, res.Response.StatusCode)
 	})
+}
+
+func TestTransformRequest_BodyLimit(t *testing.T) {
+	const limit = 10
+	srcs := map[string]secrets.Source{
+		"AWS_ACCESS_KEY_ID":     &staticSource{name: "access", value: "AKIAEXAMPLE"},
+		"AWS_SECRET_ACCESS_KEY": &staticSource{name: "secret", value: "shh"},
+	}
+	cases := []struct {
+		name        string
+		body        string
+		replacement string // what an earlier transform left as the visible body
+		readErr     error  // what an earlier transform got after body and ignored
+		chunked     bool
+		denyChunked bool
+		wantStatus  int // 0 when the request is signed
+		wantReason  string
+	}{
+		{name: "chunked under the limit", body: "012345678", chunked: true},
+		{name: "chunked at the limit", body: "0123456789", chunked: true},
+		{name: "chunked over the limit", body: "0123456789abcdef", chunked: true, wantStatus: http.StatusRequestEntityTooLarge, wantReason: "body_truncated"},
+		{name: "chunked over the limit, chunked not allowed", body: "0123456789abcdef", chunked: true, denyChunked: true, wantStatus: http.StatusBadRequest, wantReason: "chunked_body_not_allowed"},
+		{name: "content length at the limit", body: "0123456789"},
+		{name: "content length over the limit", body: "0123456789a", wantStatus: http.StatusRequestEntityTooLarge, wantReason: "body_truncated"},
+		{name: "content length over the limit, prefix grown to that length", body: "0123456789a", replacement: "ABCDEFGHIJK", wantStatus: http.StatusRequestEntityTooLarge, wantReason: "body_truncated"},
+		{name: "content length under the limit, body made shorter", body: "012345678", replacement: "ABC"},
+		{name: "chunked, read error ignored earlier", body: "01234", chunked: true, readErr: io.ErrUnexpectedEOF, wantStatus: http.StatusBadRequest, wantReason: "body_read_failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := buildTransformWith(t, minimalYAML+fmt.Sprintf("allow_chunked_body: %t\n", !tc.denyChunked), mapBuilder(srcs))
+			var signedHash string
+			a.sign = func(_ context.Context, _ aws.Credentials, _ *http.Request, payloadHash, _, _ string, _ time.Time) error {
+				signedHash = payloadHash
+				return nil
+			}
+			req := signedRequest(t, http.MethodPut, "https://bucket.s3.us-east-1.amazonaws.com/key", "us-east-1", "s3", []byte(tc.body), limit)
+			if tc.chunked {
+				req.ContentLength = -1
+			}
+			if tc.readErr != nil {
+				req.Body = transform.NewBufferedBody(io.NopCloser(io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(tc.readErr))), limit)
+				_, err := io.ReadAll(req.Body)
+				require.ErrorIs(t, err, tc.readErr)
+			}
+			if tc.replacement != "" {
+				_, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				transform.RequireBufferedBody(req.Body).ReplaceBuffered([]byte(tc.replacement))
+			}
+
+			tctx := newContext()
+			res, err := a.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			if tc.wantStatus != 0 {
+				require.Equal(t, transform.ActionReject, res.Action)
+				require.Equal(t, tc.wantStatus, res.Response.StatusCode)
+				require.Equal(t, tc.wantReason, tctx.DrainAnnotations()["rejected"])
+				require.Empty(t, signedHash, "must not sign a truncated body")
+				return
+			}
+			require.Equal(t, transform.ActionContinue, res.Action)
+			want := tc.body
+			if tc.replacement != "" {
+				want = tc.replacement
+			}
+			require.Equal(t, sha256Hex([]byte(want)), signedHash)
+			forwarded, err := io.ReadAll(transform.RequireBufferedBody(req.Body).StreamingReader())
+			require.NoError(t, err)
+			require.Equal(t, want, string(forwarded))
+		})
+	}
 }
 
 func sha256Hex(b []byte) string {

@@ -527,11 +527,11 @@ transforms:
   # Coinbase Prime, etc.) — the four enums (algorithm, key_encoding,
   # output_encoding, timestamp format) cover most signing schemes.
   #
-  # Requires MITM mode. A truncated body would produce an invalid signature, so
-  # the transform rejects any request whose body cannot be verified intact:
-  # bodies shorter than Content-Length (truncated by max_request_body_bytes
-  # above) → 413, chunked bodies → 400 unless allow_chunked_body: true. If you
-  # sign large bodies, raise proxy.max_request_body_bytes accordingly.
+  # Requires MITM mode. Only a complete body can be signed, so the transform
+  # rejects any request whose body cannot be verified intact: bodies longer than
+  # max_request_body_bytes above → 413, chunked bodies → 400 unless
+  # allow_chunked_body: true. If you sign large bodies, raise
+  # proxy.max_request_body_bytes accordingly.
   #
   # The required "secret" credential is the HMAC key; all other credentials are
   # user-named and addressable from header templates as .Credentials.<name>.
@@ -574,9 +574,9 @@ transforms:
   #   AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
   # then point the SDK at this proxy. The real keys never leave the proxy.
   #
-  # Requires MITM mode. Bodies shorter than Content-Length → 413, chunked
-  # bodies → 400 unless allow_chunked_body: true. For streaming uploads or any
-  # case where the body must not be buffered (S3 multipart, etc.) set
+  # Requires MITM mode. Bodies longer than proxy.max_request_body_bytes → 413,
+  # chunked bodies → 400 unless allow_chunked_body: true. For streaming uploads
+  # or any case where the body must not be buffered (S3 multipart, etc.) set
   # unsigned_payload: true.
   #
   # - name: aws_auth
