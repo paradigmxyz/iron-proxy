@@ -88,6 +88,31 @@ func TestRestrictTenantSources_Transforms(t *testing.T) {
 			},
 		},
 		{
+			name: "aws_auth with accounts drops only the offending account entry",
+			transforms: `[{"name":"aws_auth","config":{"accounts":[
+				{"inbound_access_key_id":"A","access_key_id":{"type":"env","var":"AK"},"secret_access_key":{"type":"control_plane","value":"sk"},"rules":[{"host":"*.amazonaws.com"}]},
+				{"inbound_access_key_id":"B","access_key_id":{"type":"control_plane","value":"ak"},"secret_access_key":{"type":"control_plane","value":"sk"},"session_token":{"type":"control_plane","value":"st"},"rules":[{"host":"*.amazonaws.com"}]}
+			]}}]`,
+			want: `[{"name":"aws_auth","config":{"accounts":[
+				{"inbound_access_key_id":"B","access_key_id":{"type":"control_plane","value":"ak"},"secret_access_key":{"type":"control_plane","value":"sk"},"session_token":{"type":"control_plane","value":"st"},"rules":[{"host":"*.amazonaws.com"}]}
+			]}}]`,
+			wantReasons: []string{
+				`transforms[0] (aws_auth): accounts[0].access_key_id uses disallowed source type "env"`,
+			},
+		},
+		{
+			name: "aws_auth with accounts drops the transform when every account is disallowed",
+			transforms: `[{"name":"aws_auth","config":{"accounts":[
+				{"inbound_access_key_id":"A","access_key_id":{"type":"env","var":"AK"},"secret_access_key":{"type":"control_plane","value":"sk"},"rules":[{"host":"*.amazonaws.com"}]},
+				{"inbound_access_key_id":"B","access_key_id":{"type":"control_plane","value":"ak"},"secret_access_key":{"type":"control_plane","value":"sk"},"session_token":{"type":"file","path":"/run/st"},"rules":[{"host":"*.amazonaws.com"}]}
+			]}}]`,
+			want: `[]`,
+			wantReasons: []string{
+				`transforms[0] (aws_auth): accounts[0].access_key_id uses disallowed source type "env"`,
+				`transforms[0] (aws_auth): accounts[1].session_token uses disallowed source type "file"`,
+			},
+		},
+		{
 			name:       "drops gcp_auth with an env keyfile",
 			transforms: `[{"name":"gcp_auth","config":{"keyfile":{"type":"env","var":"GCP_KEYFILE"},"scopes":["https://www.googleapis.com/auth/cloud-platform"]}}]`,
 			want:       `[]`,

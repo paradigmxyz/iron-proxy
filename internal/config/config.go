@@ -8,12 +8,17 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
 )
 
 const (
+	// DefaultMaxResponseBodyBytes is the default cap on buffered response
+	// bodies when a transform reads the response body.
+	DefaultMaxResponseBodyBytes = 16 << 20 // 16 MiB
+
 	// DefaultUpstreamResponseHeaderTimeout is the default cap on how long the
 	// proxy waits for upstream response headers before returning 502.
 	DefaultUpstreamResponseHeaderTimeout = 30 * time.Second
@@ -118,6 +123,11 @@ type Proxy struct {
 	// upstream SOCKS5/HTTP CONNECT proxy. The standard HTTP_PROXY/HTTPS_PROXY/
 	// NO_PROXY environment variables override these fields when set.
 	UpstreamProxy UpstreamProxy `yaml:"upstream_proxy"`
+	// UserAgent, when non-empty, sets the default User-Agent header on proxied
+	// upstream requests (HTTP, HTTPS, and WebSocket) when the request does not
+	// already carry a non-empty User-Agent (e.g. omitted by the client or
+	// stripped by header_allowlist), replacing Go's default Go-http-client/*.
+	UserAgent string `yaml:"user_agent"`
 }
 
 // CIDRList is a list of CIDR strings whose presence in YAML is distinguishable
@@ -147,12 +157,22 @@ type TLS struct {
 	CAKey               string `yaml:"ca_key"`
 	CertCacheSize       int    `yaml:"cert_cache_size"`
 	LeafCertExpiryHours int    `yaml:"leaf_cert_expiry_hours"`
+	// LeafKeyAlgorithm selects the key algorithm for generated leaf
+	// certificates: "ecdsa-p256" (default) or "ecdsa-p384". It is independent
+	// of the CA key algorithm.
+	LeafKeyAlgorithm string `yaml:"leaf_key_algorithm"`
 }
 
 // TLS mode values.
 const (
 	TLSModeMITM    = "mitm"
 	TLSModeSNIOnly = "sni-only"
+)
+
+// TLS leaf key algorithm values.
+const (
+	TLSLeafKeyAlgorithmECDSAP256 = "ecdsa-p256"
+	TLSLeafKeyAlgorithmECDSAP384 = "ecdsa-p384"
 )
 
 // Transform is a named transform with arbitrary config.
@@ -289,7 +309,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Proxy.MaxRequestBodyBytes == 0 {
 		cfg.Proxy.MaxRequestBodyBytes = 1 << 20 // 1 MiB
 	}
-	// MaxResponseBodyBytes defaults to 0 (uncapped).
+	if cfg.Proxy.MaxResponseBodyBytes == 0 {
+		cfg.Proxy.MaxResponseBodyBytes = DefaultMaxResponseBodyBytes
+	}
 	if cfg.Proxy.UpstreamResponseHeaderTimeout == 0 {
 		cfg.Proxy.UpstreamResponseHeaderTimeout = Duration(DefaultUpstreamResponseHeaderTimeout)
 	}
@@ -305,6 +327,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.TLS.LeafCertExpiryHours == 0 {
 		cfg.TLS.LeafCertExpiryHours = 72
+	}
+	if cfg.TLS.LeafKeyAlgorithm == "" {
+		cfg.TLS.LeafKeyAlgorithm = TLSLeafKeyAlgorithmECDSAP256
 	}
 	if cfg.Metrics.Listen == "" {
 		cfg.Metrics.Listen = ":9090"
@@ -346,12 +371,21 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("tls.mode must be %q or %q; got %q", TLSModeMITM, TLSModeSNIOnly, cfg.TLS.Mode)
 	}
 
+	switch cfg.TLS.LeafKeyAlgorithm {
+	case TLSLeafKeyAlgorithmECDSAP256, TLSLeafKeyAlgorithmECDSAP384:
+	default:
+		return fmt.Errorf("tls.leaf_key_algorithm must be %q or %q; got %q", TLSLeafKeyAlgorithmECDSAP256, TLSLeafKeyAlgorithmECDSAP384, cfg.TLS.LeafKeyAlgorithm)
+	}
+
 	if _, err := parseLogLevel(cfg.Log.Level); err != nil {
 		return fmt.Errorf("log.level: %w", err)
 	}
 
 	if cfg.Proxy.UpstreamResponseHeaderTimeout <= 0 {
 		return fmt.Errorf("proxy.upstream_response_header_timeout must be positive; got %s", time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout))
+	}
+	if cfg.Proxy.UserAgent != "" && !httpguts.ValidHeaderFieldValue(cfg.Proxy.UserAgent) {
+		return fmt.Errorf("proxy.user_agent is not a valid HTTP header value")
 	}
 	if cfg.ControlPlane.PollInterval <= 0 {
 		return fmt.Errorf("control_plane.poll_interval must be positive; got %s", time.Duration(cfg.ControlPlane.PollInterval))

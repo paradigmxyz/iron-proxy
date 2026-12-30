@@ -38,6 +38,14 @@ proxy:
   # to begin replying (e.g. LLM context-compaction endpoints).
   # upstream_response_header_timeout: "5m"
   #
+  # Default User-Agent header sent on proxied upstream requests (HTTP, HTTPS,
+  # and WebSocket) when the request does not already have one (e.g. omitted by
+  # the client or stripped by header_allowlist), replacing Go's default
+  # Go-http-client/* header. Client-supplied User-Agent headers that survive
+  # request transforms are preserved.
+  # Env override: IRON_PROXY_USER_AGENT
+  # user_agent: "Mozilla/5.0 ..."
+  #
   # CIDRs the proxy refuses to dial upstream. Enforced at TCP connect time
   # against the resolved address — defeats DNS rebinding and TOCTOU between
   # allowlist evaluation and the eventual connect. CIDR notation is required
@@ -90,6 +98,12 @@ tls:
   ca_key: "/etc/iron-proxy/ca.key"
   cert_cache_size: 1000
   leaf_cert_expiry_hours: 72
+  # leaf_key_algorithm selects the key algorithm for generated leaf
+  # certificates: "ecdsa-p256" (default) or "ecdsa-p384". The leaf key is
+  # independent of the CA key: a P-384 CA still signs P-256 leaf keys unless
+  # this is set to "ecdsa-p384". Equivalent env override:
+  # IRON_TLS_LEAF_KEY_ALGORITHM.
+  leaf_key_algorithm: "ecdsa-p256"
 
 # Transform configuration
 transforms:
@@ -569,6 +583,7 @@ transforms:
   #   config:
   #     access_key_id:     {type: env, var: AWS_ACCESS_KEY_ID}
   #     secret_access_key: {type: env, var: AWS_SECRET_ACCESS_KEY}
+  #     # session_token:   {type: env, var: AWS_SESSION_TOKEN}   # for temporary (STS) credentials
   #     # allowed_regions:  ["us-east-1", "eu-west-1"]           # optional safety gate; default allows any region
   #     # allowed_services: ["bedrock", "s3", "dynamodb"]        # optional safety gate; default allows any service
   #     # unsigned_payload: false
@@ -589,6 +604,30 @@ transforms:
   #     allowed_services: ["bedrock"]
   #     rules:
   #       - host: "*.amazonaws.com"
+  #
+  # Several accounts on the same hosts: list them under accounts with an
+  # inbound_access_key_id on each entry. The agent picks the account via its
+  # AWS profile's placeholder access key id. This selects an account, it does
+  # not restrict one: any agent behind the proxy can use any listed key.
+  # Requests whose key matches no entry are rejected (403) unless an entry
+  # omits inbound_access_key_id as a default fallback. When rotating file-based
+  # credentials, write the three files and call /v1/reload so they are picked
+  # up together.
+  # - name: aws_auth
+  #   config:
+  #     accounts:
+  #       - inbound_access_key_id: "PLACEHOLDER_PROD"
+  #         access_key_id:     {type: file, path: /secrets/prod/access_key_id}
+  #         secret_access_key: {type: file, path: /secrets/prod/secret_access_key}
+  #         session_token:     {type: file, path: /secrets/prod/session_token}
+  #         rules:
+  #           - host: "*.amazonaws.com"
+  #       - inbound_access_key_id: "PLACEHOLDER_DEV"
+  #         access_key_id:     {type: file, path: /secrets/dev/access_key_id}
+  #         secret_access_key: {type: file, path: /secrets/dev/secret_access_key}
+  #         session_token:     {type: file, path: /secrets/dev/session_token}
+  #         rules:
+  #           - host: "*.amazonaws.com"
 
   # Header allowlist: strips any request header not listed below before the
   # request goes upstream. Default-deny — every header must either match a

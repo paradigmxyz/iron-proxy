@@ -273,6 +273,7 @@ tls:
   ca_key: "/etc/iron-proxy/ca.key" # Required
   cert_cache_size: 1000 # LRU cache for generated leaf certs
   leaf_cert_expiry_hours: 72
+  leaf_key_algorithm: "ecdsa-p256" # "ecdsa-p256" (default) or "ecdsa-p384"
 
 transforms:
   - name: allowlist
@@ -1338,8 +1339,9 @@ config, must be one of `control_plane`, `tenant_token`, `1password`,
 `1password_connect`, `aws_sm`, or `aws_ssm`; the only credentials provider
 tenants may use is `workload_identity`. Any other type — `env`, `file`,
 `vault_kv`, judge providers, or a type added later — is dropped, as is any
-transform config with a GCP `keyfile_path` or `impersonate_service_account`. For `oauth_token`, only the
-offending token entries are dropped. Checks read exact keys, and kept entries
+transform config with a GCP `keyfile_path` or `impersonate_service_account`. For `oauth_token` and
+multi-account `aws_auth`, only the offending `tokens` / `accounts` entries are
+dropped. Checks read exact keys, and kept entries
 are re-encoded from what was checked, so duplicate or case-variant keys cannot
 slip a different source past the check.
 

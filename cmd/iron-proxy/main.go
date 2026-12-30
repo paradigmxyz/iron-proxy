@@ -193,8 +193,13 @@ func main() {
 	// terminated and no leaf certs are generated.
 	var certCache *certcache.Cache
 	if cfg.TLS.Mode != config.TLSModeSNIOnly {
+		leafKeyAlgorithm, err := certcache.ParseKeyAlgorithm(cfg.TLS.LeafKeyAlgorithm)
+		if err != nil {
+			logger.Error("parsing tls leaf key algorithm", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
 		leafExpiry := time.Duration(cfg.TLS.LeafCertExpiryHours) * time.Hour
-		certCache, err = certcache.New(cfg.TLS.CACert, cfg.TLS.CAKey, cfg.TLS.CertCacheSize, leafExpiry)
+		certCache, err = certcache.New(cfg.TLS.CACert, cfg.TLS.CAKey, cfg.TLS.CertCacheSize, leafExpiry, leafKeyAlgorithm)
 		if err != nil {
 			logger.Error("initializing cert cache", slog.String("error", err.Error()))
 			os.Exit(1)
@@ -300,6 +305,7 @@ func main() {
 		Logger:                        logger,
 		UpstreamResponseHeaderTimeout: time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout),
 		UpstreamProxy:                 cfg.Proxy.UpstreamProxy.ProxyFunc(),
+		UserAgent:                     cfg.Proxy.UserAgent,
 		// Managed proxies fail closed until the first control-plane config
 		// has been applied; an un-synced pipeline would otherwise pass
 		// requests through with placeholder credentials intact.

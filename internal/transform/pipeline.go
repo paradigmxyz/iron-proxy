@@ -149,6 +149,11 @@ func (p *Pipeline) BodyLimits() BodyLimits {
 	return p.bodyLimits
 }
 
+// Transforms returns the pipeline's transforms in execution order.
+func (p *Pipeline) Transforms() []Transformer {
+	return p.transforms
+}
+
 // Empty returns true if the pipeline has no transforms.
 func (p *Pipeline) Empty() bool {
 	return len(p.transforms) == 0

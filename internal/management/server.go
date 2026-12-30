@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ReloadFunc rebuilds the running pipeline from the on-disk config. ctx is
@@ -94,8 +95,11 @@ func New(opts Options) *Server {
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/sync", s.handleSync)
 	s.server = &http.Server{
-		Addr:    opts.Addr,
-		Handler: mux,
+		Addr:              opts.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	return s
 }

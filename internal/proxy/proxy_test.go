@@ -31,6 +31,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/allowlist"
 )
 
 func testLogger() *slog.Logger {
@@ -114,7 +115,7 @@ func startProxyWithTransforms(t *testing.T, transforms []transform.Transformer) 
 	t.Helper()
 
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	pipeline := transform.NewPipeline(transforms, transform.BodyLimits{}, testLogger())
@@ -1319,7 +1320,7 @@ func TestHTTPProxy_FailsClosedUntilReady(t *testing.T) {
 	defer upstream.Close()
 
 	caCert, caKey := generateTestCA(t)
-	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
+	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 
 	pipeline := transform.NewPipeline(nil, transform.BodyLimits{}, testLogger())
@@ -1366,4 +1367,87 @@ func TestHTTPProxy_FailsClosedUntilReady(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func TestGetCertificate_DisallowedSNIDoesNotMintCert(t *testing.T) {
+	al, err := allowlist.New([]string{"allowed.example.com"}, nil)
+	require.NoError(t, err)
+
+	p, _, httpsAddr, pool := startProxyWithTransforms(t, []transform.Transformer{al})
+
+	// TLS handshake with a disallowed SNI must fail before minting/caching a cert.
+	conn, err := tls.Dial("tcp", httpsAddr, &tls.Config{
+		ServerName: "evil.example.com",
+		RootCAs:    pool,
+	})
+	require.Error(t, err)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.Equal(t, 0, p.certCache.Len(), "disallowed SNI must not mint or cache a leaf cert")
+
+	// Allowed SNI succeeds and caches a single leaf cert.
+	cert, err := p.getCertificate(&tls.ClientHelloInfo{ServerName: "allowed.example.com"})
+	require.NoError(t, err)
+	require.NotNil(t, cert)
+	require.Equal(t, 1, p.certCache.Len())
+}
+
+func TestHTTPProxy_UserAgent(t *testing.T) {
+	const browserUA = "Mozilla/5.0 ProxyTest/1.0"
+
+	cases := []struct {
+		name      string
+		proxyUA   string
+		clientUA  string
+		wantGotUA string
+	}{
+		{
+			name:      "client UA overrides configured default UA",
+			proxyUA:   browserUA,
+			clientUA:  "custom-client/1.0",
+			wantGotUA: "custom-client/1.0",
+		},
+		{
+			name:      "configured UA sent when client omits UA",
+			proxyUA:   browserUA,
+			clientUA:  "",
+			wantGotUA: browserUA,
+		},
+		{
+			name:      "unset proxy UA preserves client UA",
+			proxyUA:   "",
+			clientUA:  "custom-client/1.0",
+			wantGotUA: "custom-client/1.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotUA string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUA = r.Header.Get("User-Agent")
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer upstream.Close()
+
+			p, httpAddr, _, _ := startProxy(t)
+			p.userAgent = tc.proxyUA
+
+			req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/test", httpAddr), nil)
+			require.NoError(t, err)
+			req.Host = upstream.Listener.Addr().String()
+			if tc.clientUA != "" {
+				req.Header.Set("User-Agent", tc.clientUA)
+			} else {
+				req.Header["User-Agent"] = []string{""}
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, tc.wantGotUA, gotUA)
+		})
+	}
 }

@@ -20,6 +20,11 @@ import (
 // field and allocates the declared size before decoding the message.
 const maxFrontendMessageBodyLen = 16 << 20
 
+// maxBackendMessageBodyLen caps every upstream backend message forwarded to the
+// client. pgproto3 otherwise imposes no limit on backend message bodies, which
+// would allow a corrupted or malicious upstream to trigger unbounded buffering.
+const maxBackendMessageBodyLen = 16 << 20
+
 // runSession owns a single client connection from accept through close. It
 // performs the proxy-side handshake under a deadline, selects a route from the
 // startup database name, opens an upstream connection through pgconn, issues
@@ -313,6 +318,9 @@ type relay struct {
 }
 
 func newRelay(clientConn, upstreamConn net.Conn, backend *pgproto3.Backend, frontend *pgproto3.Frontend, upstream *Upstream, logger *slog.Logger) *relay {
+	if frontend != nil {
+		frontend.SetMaxBodyLen(maxBackendMessageBodyLen)
+	}
 	return &relay{
 		clientConn:   clientConn,
 		upstreamConn: upstreamConn,
@@ -329,10 +337,20 @@ func (r *relay) run() {
 
 	go func() {
 		defer func() { done <- struct{}{} }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.logger.Error("postgres: panic in client-to-server relay", slog.Any("panic", rec))
+			}
+		}()
 		r.clientToServer()
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.logger.Error("postgres: panic in server-to-client relay", slog.Any("panic", rec))
+			}
+		}()
 		r.serverToClient()
 	}()
 

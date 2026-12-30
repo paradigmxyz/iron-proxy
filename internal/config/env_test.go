@@ -26,11 +26,12 @@ func TestLoadConfig_EnvOnly_Defaults(t *testing.T) {
 	require.Equal(t, ":443", cfg.Proxy.HTTPSListen)
 	require.Equal(t, "", cfg.Proxy.TunnelListen)
 	require.Equal(t, int64(1<<20), cfg.Proxy.MaxRequestBodyBytes)
-	require.Equal(t, int64(0), cfg.Proxy.MaxResponseBodyBytes)
+	require.Equal(t, int64(DefaultMaxResponseBodyBytes), cfg.Proxy.MaxResponseBodyBytes)
 	require.Equal(t, "/ca.pem", cfg.TLS.CACert)
 	require.Equal(t, "/ca-key.pem", cfg.TLS.CAKey)
 	require.Equal(t, 1000, cfg.TLS.CertCacheSize)
 	require.Equal(t, 72, cfg.TLS.LeafCertExpiryHours)
+	require.Equal(t, "ecdsa-p256", cfg.TLS.LeafKeyAlgorithm)
 	require.Equal(t, ":9090", cfg.Metrics.Listen)
 	require.Equal(t, "info", cfg.Log.Level)
 	require.Empty(t, cfg.Transforms)
@@ -53,6 +54,7 @@ func TestLoadConfig_EnvOnly_AllOverrides(t *testing.T) {
 		"IRON_TLS_CA_KEY":                             "/custom/ca-key.pem",
 		"IRON_TLS_CERT_CACHE_SIZE":                    "500",
 		"IRON_TLS_LEAF_CERT_EXPIRY_HOURS":             "24",
+		"IRON_TLS_LEAF_KEY_ALGORITHM":                 "ecdsa-p384",
 		"IRON_METRICS_LISTEN":                         ":2112",
 		"IRON_LOG_LEVEL":                              "debug",
 	})
@@ -74,6 +76,7 @@ func TestLoadConfig_EnvOnly_AllOverrides(t *testing.T) {
 	require.Equal(t, "/custom/ca-key.pem", cfg.TLS.CAKey)
 	require.Equal(t, 500, cfg.TLS.CertCacheSize)
 	require.Equal(t, 24, cfg.TLS.LeafCertExpiryHours)
+	require.Equal(t, "ecdsa-p384", cfg.TLS.LeafKeyAlgorithm)
 	require.Equal(t, ":2112", cfg.Metrics.Listen)
 	require.Equal(t, "debug", cfg.Log.Level)
 	require.Equal(t, 5*time.Minute, time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout))

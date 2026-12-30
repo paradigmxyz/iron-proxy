@@ -137,6 +137,105 @@ func TestRelayClosesConnectionForOversizedFrontendMessage(t *testing.T) {
 	upstreamClosed = true
 }
 
+func TestRelayClosesConnectionForOversizedBackendMessage(t *testing.T) {
+	client, relayClient := net.Pipe()
+	relayUpstream, upstream := net.Pipe()
+	clientClosed := false
+	upstreamClosed := false
+	t.Cleanup(func() {
+		if !clientClosed {
+			require.NoError(t, client.Close())
+		}
+		if !upstreamClosed {
+			require.NoError(t, upstream.Close())
+		}
+	})
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	r := newRelay(
+		relayClient,
+		relayUpstream,
+		newClientBackend(relayClient),
+		pgproto3.NewFrontend(relayUpstream, relayUpstream),
+		&Upstream{},
+		logger,
+	)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.run()
+	}()
+
+	header := make([]byte, 5)
+	header[0] = 'D' // DataRow
+	// The protocol length includes its own four bytes, but not the message type.
+	binary.BigEndian.PutUint32(header[1:], uint32(maxBackendMessageBodyLen+5))
+	_, err := upstream.Write(header)
+	require.NoError(t, err)
+
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	_, err = client.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		require.FailNow(t, "relay did not stop after oversized backend message")
+	}
+
+	require.NoError(t, client.Close())
+	clientClosed = true
+	require.NoError(t, upstream.Close())
+	upstreamClosed = true
+}
+
+func TestRelayRecoversFromGoroutinePanic(t *testing.T) {
+	cases := []struct {
+		name        string
+		nilBackend  bool
+		nilFrontend bool
+	}{
+		{name: "client to server panic", nilBackend: true},
+		{name: "server to client panic", nilFrontend: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, relayClient := net.Pipe()
+			relayUpstream, upstream := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()   // relay.run closes the peer end
+				_ = upstream.Close() // relay.run closes the peer end
+			})
+
+			var backend *pgproto3.Backend
+			if !tc.nilBackend {
+				backend = newClientBackend(relayClient)
+			}
+			var frontend *pgproto3.Frontend
+			if !tc.nilFrontend {
+				frontend = pgproto3.NewFrontend(relayUpstream, relayUpstream)
+			}
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			r := newRelay(relayClient, relayUpstream, backend, frontend, &Upstream{}, logger)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				r.run()
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				require.FailNow(t, "relay did not stop after goroutine panic")
+			}
+		})
+	}
+}
+
 func TestRelayPreservesUpstreamTransactionStateOnReject(t *testing.T) {
 	statuses := []struct {
 		name  string
