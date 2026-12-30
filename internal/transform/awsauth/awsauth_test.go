@@ -860,7 +860,15 @@ accounts:
 `, mapBuilder(srcs))
 
 		presigned := func(key string) *http.Request {
-			req, err := http.NewRequest(http.MethodGet, "https://bucket.s3.us-east-1.amazonaws.com/k?X-Amz-Credential="+key+"%2F20250102%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=abc", nil)
+			rawURL := "https://bucket.s3.us-east-1.amazonaws.com/k?versionId=v1" +
+				"&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+				"&X-Amz-Credential=" + key + "%2F20250102%2Fus-east-1%2Fs3%2Faws4_request" +
+				"&X-Amz-Date=20250102T000000Z" +
+				"&X-Amz-Expires=300" +
+				"&X-Amz-SignedHeaders=host" +
+				"&X-Amz-Security-Token=placeholder-token" +
+				"&X-Amz-Signature=abc"
+			req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 			require.NoError(t, err)
 			req.Body = transform.NewBufferedBody(http.NoBody, 1<<20)
 			return req
@@ -871,6 +879,7 @@ accounts:
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionContinue, res.Action)
 		require.Contains(t, reqOK.Header.Get("Authorization"), "Credential=AKIAACCOUNTA/")
+		require.Equal(t, "versionId=v1", reqOK.URL.RawQuery)
 
 		reqBad := presigned("PLACEHOLDERB")
 		res, err = a.TransformRequest(context.Background(), newContext(), reqBad)

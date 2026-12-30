@@ -378,9 +378,11 @@ func (a *AWSAuth) TransformRequest(ctx context.Context, tctx *transform.Transfor
 		return reject, nil
 	}
 
-	// Strip the inbound placeholder signature so SignHTTP produces a fresh,
-	// untainted signature using only the headers we want signed.
+	// Strip the inbound placeholder signature (headers and any pre-signed URL
+	// query params) so SignHTTP produces a fresh, untainted signature without
+	// leaving conflicting query-string credentials on the wire.
 	stripInboundSignatureHeaders(req)
+	stripInboundSignatureQueryParams(req)
 	// Hop-by-hop headers never reach the upstream (the outbound transport
 	// drops them), so signing them would produce a signature the upstream
 	// cannot verify.
@@ -493,6 +495,37 @@ func stripInboundSignatureHeaders(req *http.Request) {
 	req.Header.Del("X-Amz-Date")
 	req.Header.Del("X-Amz-Security-Token")
 	req.Header.Del("X-Amz-Content-Sha256")
+}
+
+var sigV4QueryParams = map[string]struct{}{
+	"x-amz-algorithm":      {},
+	"x-amz-credential":     {},
+	"x-amz-date":           {},
+	"x-amz-expires":        {},
+	"x-amz-signedheaders":  {},
+	"x-amz-signature":      {},
+	"x-amz-security-token": {},
+}
+
+// stripInboundSignatureQueryParams removes SigV4 query-string authentication
+// parameters from a pre-signed URL so header re-signing does not send
+// conflicting header and query credentials upstream. Non-auth query parameters
+// are preserved, and requests without SigV4 query parameters are untouched.
+func stripInboundSignatureQueryParams(req *http.Request) {
+	if req.URL == nil || req.URL.RawQuery == "" {
+		return
+	}
+	q := req.URL.Query()
+	changed := false
+	for k := range q {
+		if _, ok := sigV4QueryParams[strings.ToLower(k)]; ok {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if changed {
+		req.URL.RawQuery = q.Encode()
+	}
 }
 
 // hopByHopHeaders are the RFC 9110 section 7.6.1 connection-specific headers,
