@@ -622,3 +622,15 @@ func TestSendResponseBody_OversizeFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestProtoToHeaders_CanonicalizesKeys(t *testing.T) {
+	got := protoToHeaders(map[string]*transformv1.HeaderValues{
+		"x-id-token": {Values: []string{"first"}},
+		"X-ID-TOKEN": {Values: []string{"second"}},
+	})
+	require.Len(t, got, 1)
+	require.ElementsMatch(t, []string{"first", "second"}, got["X-Id-Token"])
+
+	got.Del("X-Id-Token")
+	require.Empty(t, got)
+}

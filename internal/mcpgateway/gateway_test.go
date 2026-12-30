@@ -115,6 +115,110 @@ var: MISSING_MCP_TOKEN
 	require.Contains(t, err.Error(), `gateway credential "MISSING_MCP_TOKEN" unavailable`)
 }
 
+func TestApplyEmptyFormattedCredentialDeletesTarget(t *testing.T) {
+	t.Setenv("MCP_TOKEN", "real-token")
+
+	cases := []struct {
+		name     string
+		inject   InjectConfig
+		setupReq func(req *http.Request)
+		check    func(t *testing.T, req *http.Request, applied *AppliedRoute)
+	}{
+		{
+			name: "header absent stays absent",
+			inject: InjectConfig{
+				Header:    "X-Id-Token",
+				Formatter: `{{ if eq .Value "other" }}{{ .Value }}{{ end }}`,
+			},
+			check: func(t *testing.T, req *http.Request, applied *AppliedRoute) {
+				_, exists := req.Header["X-Id-Token"]
+				require.False(t, exists)
+				require.Empty(t, applied.InjectedCredentialIDs)
+			},
+		},
+		{
+			name: "existing header deleted",
+			inject: InjectConfig{
+				Header:    "X-Id-Token",
+				Formatter: `{{ if eq .Value "other" }}{{ .Value }}{{ end }}`,
+			},
+			setupReq: func(req *http.Request) {
+				req.Header.Set("X-Id-Token", "client-supplied")
+			},
+			check: func(t *testing.T, req *http.Request, applied *AppliedRoute) {
+				_, exists := req.Header["X-Id-Token"]
+				require.False(t, exists)
+				require.Empty(t, applied.InjectedCredentialIDs)
+			},
+		},
+		{
+			name: "existing query param deleted",
+			inject: InjectConfig{
+				QueryParam: "token",
+				Formatter:  `{{ if eq .Value "other" }}{{ .Value }}{{ end }}`,
+			},
+			setupReq: func(req *http.Request) {
+				req.URL.RawQuery = "token=client-supplied&keep=1"
+			},
+			check: func(t *testing.T, req *http.Request, applied *AppliedRoute) {
+				require.False(t, req.URL.Query().Has("token"))
+				require.Equal(t, "1", req.URL.Query().Get("keep"))
+				require.Empty(t, applied.InjectedCredentialIDs)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := Compile(Config{
+				Routes: []RouteConfig{{
+					Name:     "github",
+					Rules:    []hostmatch.RuleConfig{{Host: "github.mcp.local"}},
+					Upstream: "https://mcp.github.com",
+					Credentials: []CredentialConfig{{
+						Source: mustYAMLNode(t, "type: env\nvar: MCP_TOKEN\n"),
+						Inject: tc.inject,
+					}},
+				}},
+			})
+			require.NoError(t, err)
+
+			req := newRequest(t, "https://github.mcp.local/mcp")
+			if tc.setupReq != nil {
+				tc.setupReq(req)
+			}
+			applied, err := g.Match(req).Apply(context.Background(), req)
+			require.NoError(t, err)
+			tc.check(t, req, applied)
+		})
+	}
+}
+
+func TestApplyQueryParamRejectsMalformedQuery(t *testing.T) {
+	t.Setenv("MCP_TOKEN", "real-token")
+	g, err := Compile(Config{
+		Routes: []RouteConfig{{
+			Name:     "github",
+			Rules:    []hostmatch.RuleConfig{{Host: "github.mcp.local"}},
+			Upstream: "https://mcp.github.com",
+			Credentials: []CredentialConfig{{
+				Source: mustYAMLNode(t, "type: env\nvar: MCP_TOKEN\n"),
+				Inject: InjectConfig{
+					QueryParam: "token",
+					Formatter:  `{{ if eq .Value "other" }}{{ .Value }}{{ end }}`,
+				},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+
+	req := newRequest(t, "https://github.mcp.local/mcp")
+	req.URL.RawQuery = "token=client-supplied;other=1"
+	_, err = g.Match(req).Apply(context.Background(), req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "parsing request query")
+}
+
 func TestApplyOptionalCredentialFailure(t *testing.T) {
 	g, err := Compile(Config{
 		Routes: []RouteConfig{{

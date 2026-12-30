@@ -1139,6 +1139,91 @@ func TestInject_HeaderReplacesExistingValueCaseInsensitively(t *testing.T) {
 	require.Equal(t, []string{"sk-real-openai-key"}, req.Header.Values("X-API-KEY"))
 }
 
+func TestInject_EmptyFormattedValueDeletesTarget(t *testing.T) {
+	const emptyFormatter = `{{ if eq .Value "never-matches" }}Bearer {{ .Value }}{{ end }}`
+
+	cases := []struct {
+		name     string
+		inject   *injectConfig
+		setupReq func(req *http.Request)
+		check    func(t *testing.T, req *http.Request)
+	}{
+		{
+			name:   "header absent stays absent",
+			inject: &injectConfig{Header: "X-Id-Token", Formatter: emptyFormatter},
+			check: func(t *testing.T, req *http.Request) {
+				_, exists := req.Header["X-Id-Token"]
+				require.False(t, exists, "must not send an empty header")
+			},
+		},
+		{
+			name:   "existing header is deleted",
+			inject: &injectConfig{Header: "X-Id-Token", Formatter: emptyFormatter},
+			setupReq: func(req *http.Request) {
+				req.Header.Set("X-Id-Token", "client-supplied")
+			},
+			check: func(t *testing.T, req *http.Request) {
+				_, exists := req.Header["X-Id-Token"]
+				require.False(t, exists)
+			},
+		},
+		{
+			name:   "existing query param is deleted",
+			inject: &injectConfig{QueryParam: "token", Formatter: emptyFormatter},
+			setupReq: func(req *http.Request) {
+				req.URL.RawQuery = "token=client-supplied&keep=1"
+			},
+			check: func(t *testing.T, req *http.Request) {
+				require.False(t, req.URL.Query().Has("token"))
+				require.Equal(t, "1", req.URL.Query().Get("keep"))
+			},
+		},
+		{
+			name:   "absent query param leaves raw query untouched",
+			inject: &injectConfig{QueryParam: "token", Formatter: emptyFormatter},
+			setupReq: func(req *http.Request) {
+				req.URL.RawQuery = "b=2&a=1"
+			},
+			check: func(t *testing.T, req *http.Request) {
+				require.Equal(t, "b=2&a=1", req.URL.RawQuery)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeSecrets(t, []secretEntry{injectEntry(func(e *secretEntry) {
+				e.Inject = tc.inject
+			})})
+
+			req := openaiReq("GET", "/v1/chat")
+			if tc.setupReq != nil {
+				tc.setupReq(req)
+			}
+			tctx := &transform.TransformContext{}
+			res, err := s.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			require.Equal(t, transform.ActionContinue, res.Action)
+			tc.check(t, req)
+			require.NotContains(t, tctx.DrainAnnotations(), "injected")
+		})
+	}
+}
+
+func TestInject_QueryParamRejectsMalformedQuery(t *testing.T) {
+	const emptyFormatter = `{{ if eq .Value "never-matches" }}Bearer {{ .Value }}{{ end }}`
+	s := makeSecrets(t, []secretEntry{injectEntry(func(e *secretEntry) {
+		e.Inject = &injectConfig{QueryParam: "token", Formatter: emptyFormatter}
+	})})
+
+	req := openaiReq("GET", "/v1/chat")
+	req.URL.RawQuery = "token=client-supplied;other=1"
+	tctx := &transform.TransformContext{}
+	_, err := s.TransformRequest(context.Background(), tctx, req)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "parsing request query")
+}
+
 func TestInject_Base64Formatter(t *testing.T) {
 	s := makeSecrets(t, []secretEntry{injectEntry(func(e *secretEntry) {
 		e.Inject.Formatter = `Basic {{ base64 "x-credential:" .Value }}`

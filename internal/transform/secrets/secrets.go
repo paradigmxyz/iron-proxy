@@ -423,14 +423,28 @@ func (s *Secrets) injectSecret(req *http.Request, sec *resolvedSecret, realValue
 
 	var locations []string
 	if sec.injectHeader != "" {
-		req.Header.Set(sec.injectHeader, formatted)
-		locations = append(locations, "header:"+sec.injectHeader)
+		if formatted == "" {
+			req.Header.Del(sec.injectHeader)
+		} else {
+			req.Header.Set(sec.injectHeader, formatted)
+			locations = append(locations, "header:"+sec.injectHeader)
+		}
 	}
 	if sec.injectQueryParam != "" {
-		q := req.URL.Query()
-		q.Set(sec.injectQueryParam, formatted)
-		req.URL.RawQuery = q.Encode()
-		locations = append(locations, "query:"+sec.injectQueryParam)
+		q, err := url.ParseQuery(req.URL.RawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("parsing request query: %w", err)
+		}
+		if formatted == "" {
+			if q.Has(sec.injectQueryParam) {
+				q.Del(sec.injectQueryParam)
+				req.URL.RawQuery = q.Encode()
+			}
+		} else {
+			q.Set(sec.injectQueryParam, formatted)
+			req.URL.RawQuery = q.Encode()
+			locations = append(locations, "query:"+sec.injectQueryParam)
+		}
 	}
 	return locations, nil
 }

@@ -236,11 +236,25 @@ func (r *Route) Apply(ctx context.Context, req *http.Request) (*AppliedRoute, er
 			return nil, fmt.Errorf("formatting gateway credential %q: %w", cred.sourceName, err)
 		}
 		if cred.inject.Header != "" {
+			if value == "" {
+				req.Header.Del(cred.inject.Header)
+				continue
+			}
 			req.Header.Set(cred.inject.Header, value)
 			applied.InjectedCredentialIDs = append(applied.InjectedCredentialIDs, cred.sourceName+":header:"+http.CanonicalHeaderKey(cred.inject.Header))
 			continue
 		}
-		q := req.URL.Query()
+		q, err := url.ParseQuery(req.URL.RawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("parsing request query for gateway credential %q: %w", cred.sourceName, err)
+		}
+		if value == "" {
+			if q.Has(cred.inject.QueryParam) {
+				q.Del(cred.inject.QueryParam)
+				req.URL.RawQuery = q.Encode()
+			}
+			continue
+		}
 		q.Set(cred.inject.QueryParam, value)
 		req.URL.RawQuery = q.Encode()
 		applied.InjectedCredentialIDs = append(applied.InjectedCredentialIDs, cred.sourceName+":query:"+cred.inject.QueryParam)
