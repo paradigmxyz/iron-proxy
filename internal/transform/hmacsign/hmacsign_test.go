@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/ironsh/iron-proxy/internal/headers"
 	"github.com/ironsh/iron-proxy/internal/transform"
 	"github.com/ironsh/iron-proxy/internal/transform/secrets"
 )
@@ -150,10 +149,10 @@ func TestTransformRequest(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionContinue, res.Action)
 
-		require.Equal(t, []string{"the-api-key"}, headers.Values(req.Header, "FX-ACCESS-KEY"))
-		require.Equal(t, []string{wantSig}, headers.Values(req.Header, "FX-ACCESS-SIGN"))
-		require.Equal(t, []string{wantTimestamp}, headers.Values(req.Header, "FX-ACCESS-TIMESTAMP"))
-		require.Equal(t, []string{"the-passphrase"}, headers.Values(req.Header, "FX-ACCESS-PASSPHRASE"))
+		require.Equal(t, []string{"the-api-key"}, req.Header.Values("FX-ACCESS-KEY"))
+		require.Equal(t, []string{wantSig}, req.Header.Values("FX-ACCESS-SIGN"))
+		require.Equal(t, []string{wantTimestamp}, req.Header.Values("FX-ACCESS-TIMESTAMP"))
+		require.Equal(t, []string{"the-passphrase"}, req.Header.Values("FX-ACCESS-PASSPHRASE"))
 	})
 
 	t.Run("sha512 hex output with raw key", func(t *testing.T) {
@@ -185,8 +184,8 @@ rules:
 		res, err := h.TransformRequest(context.Background(), newContext(), req)
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionContinue, res.Action)
-		require.Equal(t, []string{wantSig}, headers.Values(req.Header, "X-Signature"))
-		require.Equal(t, []string{"1700000000000"}, headers.Values(req.Header, "X-Timestamp"))
+		require.Equal(t, []string{wantSig}, req.Header.Values("X-Signature"))
+		require.Equal(t, []string{"1700000000000"}, req.Header.Values("X-Timestamp"))
 	})
 
 	t.Run("GET request has empty body in signature", func(t *testing.T) {
@@ -225,7 +224,7 @@ rules:
 		req2.ContentLength = 0
 		_, err = h.TransformRequest(context.Background(), newContext(), req2)
 		require.NoError(t, err)
-		require.Equal(t, headers.Values(req.Header, "X-Sig"), headers.Values(req2.Header, "X-Sig"))
+		require.Equal(t, req.Header.Values("X-Sig"), req2.Header.Values("X-Sig"))
 	})
 
 	t.Run("rule miss skips transform", func(t *testing.T) {
@@ -242,35 +241,6 @@ rules:
 		require.Equal(t, transform.ActionContinue, res.Action)
 		require.Empty(t, req.Header.Get("FX-ACCESS-KEY"))
 		require.Empty(t, req.Header.Get("FX-ACCESS-SIGN"))
-	})
-
-	t.Run("header casing preserved verbatim", func(t *testing.T) {
-		h := buildTransformWith(t, `
-timestamp: {format: unix_seconds}
-signature:
-  algorithm: sha256
-  key_encoding: raw
-  output_encoding: hex
-  message: "{{.Method}}"
-credentials:
-  secret: {type: env, var: SECRET}
-headers:
-  - name: "FX-ACCESS-KEY"
-    value: "v"
-  - name: "X-Mixed-Case-Header"
-    value: "v"
-rules:
-  - host: "api.example.com"
-`, mapBuilder(map[string]secrets.Source{
-			"SECRET": &staticSource{name: "secret", value: "k"},
-		}))
-		req := requestWithBody(t, http.MethodGet, "https://api.example.com/", nil, 1<<20)
-		_, err := h.TransformRequest(context.Background(), newContext(), req)
-		require.NoError(t, err)
-		// HeaderValuesByExactName bypasses http.Header.Get's canonicalization
-		// so we can verify the user's exact casing landed on the wire.
-		require.NotEmpty(t, headers.Values(req.Header, "FX-ACCESS-KEY"), "FX-ACCESS-KEY must be set with this exact casing")
-		require.NotEmpty(t, headers.Values(req.Header, "X-Mixed-Case-Header"), "X-Mixed-Case-Header must be set with this exact casing")
 	})
 
 	t.Run("body still readable downstream", func(t *testing.T) {
@@ -305,8 +275,8 @@ rules:
 		require.NoError(t, err)
 		_, err = h.TransformRequest(context.Background(), newContext(), req2)
 		require.NoError(t, err)
-		sig1 := headers.Values(req1.Header, "FX-ACCESS-SIGN")
-		sig2 := headers.Values(req2.Header, "FX-ACCESS-SIGN")
+		sig1 := req1.Header.Values("FX-ACCESS-SIGN")
+		sig2 := req2.Header.Values("FX-ACCESS-SIGN")
 		require.NotEmpty(t, sig1)
 		require.NotEmpty(t, sig2)
 		require.NotEqual(t, sig1, sig2)
@@ -328,7 +298,7 @@ rules:
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionReject, res.Action)
 		require.Equal(t, http.StatusRequestEntityTooLarge, res.Response.StatusCode)
-		require.Empty(t, headers.Values(req.Header, "FX-ACCESS-SIGN"), "must not sign a truncated body")
+		require.Empty(t, req.Header.Values("FX-ACCESS-SIGN"), "must not sign a truncated body")
 		require.Equal(t, "body_truncated", tctx.DrainAnnotations()["rejected"])
 	})
 
@@ -364,7 +334,7 @@ rules:
 		res, err := h.TransformRequest(context.Background(), newContext(), req)
 		require.NoError(t, err)
 		require.Equal(t, transform.ActionContinue, res.Action)
-		require.NotEmpty(t, headers.Values(req.Header, "FX-ACCESS-SIGN"))
+		require.NotEmpty(t, req.Header.Values("FX-ACCESS-SIGN"))
 	})
 
 	t.Run("credential unavailable rejects with 502", func(t *testing.T) {
@@ -567,8 +537,8 @@ rules: [{host: "api.falconx.io"}]
 	res, err := tr.TransformRequest(context.Background(), newContext(), req)
 	require.NoError(t, err)
 	require.Equal(t, transform.ActionContinue, res.Action)
-	require.Equal(t, []string{"the-api-key"}, headers.Values(req.Header, "FX-ACCESS-KEY"))
-	require.NotEmpty(t, headers.Values(req.Header, "FX-ACCESS-SIGN"))
+	require.Equal(t, []string{"the-api-key"}, req.Header.Values("FX-ACCESS-KEY"))
+	require.NotEmpty(t, req.Header.Values("FX-ACCESS-SIGN"))
 }
 
 // The venue verifies the signature against the path it receives, so the
@@ -613,7 +583,7 @@ func TestTransformRequest_SignsEscapedPath(t *testing.T) {
 			_, err = mac.Write([]byte(tc.wantMsg))
 			require.NoError(t, err)
 			want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-			require.Equal(t, []string{want}, headers.Values(req.Header, "FX-ACCESS-SIGN"))
+			require.Equal(t, []string{want}, req.Header.Values("FX-ACCESS-SIGN"))
 		})
 	}
 }

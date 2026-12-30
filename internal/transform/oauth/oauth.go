@@ -349,8 +349,7 @@ func buildCredentialSources(tc tokenEntryConfig, logger *slog.Logger, buildSourc
 }
 
 // buildEndpointHeaderSources resolves each token_endpoint_headers entry to a
-// secrets.Source. Header names are kept verbatim so vendors that demand a
-// specific casing (e.g. "x-api-key") get it on the wire.
+// secrets.Source.
 func buildEndpointHeaderSources(headers map[string]yaml.Node, logger *slog.Logger, buildSource sourceBuilder) (map[string]secrets.Source, error) {
 	if len(headers) == 0 {
 		return nil, nil

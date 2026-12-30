@@ -1281,9 +1281,6 @@ tokens:
 	_, err := o.TransformRequest(context.Background(), newContext(), req)
 	require.NoError(t, err)
 
-	// httptest can't observe wire-level casing (the server parses through
-	// textproto, which canonicalizes). Here we just confirm the value reached
-	// the token endpoint at all.
 	require.Equal(t, "venue-api-key", srv.LastHeaders().Get("X-Api-Key"))
 	// The inbound request itself must not have received the header.
 	require.Empty(t, req.Header.Get("X-Api-Key"))
