@@ -709,7 +709,7 @@ func TestWriteResponse(t *testing.T) {
 			Trailer: http.Header{"Grpc-Status": []string{"0"}},
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "firstsecond", recorder.Body.String())
@@ -734,7 +734,7 @@ func TestWriteResponse(t *testing.T) {
 			)), 0),
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "firstsecond", recorder.Body.String())
@@ -751,7 +751,7 @@ func TestWriteResponse(t *testing.T) {
 			Body:          transform.NewBufferedBodyFromBytes([]byte("buffered")),
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "buffered", recorder.Body.String())
@@ -769,7 +769,7 @@ func TestWriteResponse(t *testing.T) {
 			Trailer:       http.Header{"X-Test": []string{"ok"}},
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "buffered", recorder.Body.String())
@@ -791,7 +791,7 @@ func TestWriteResponse(t *testing.T) {
 			)),
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "chunk1\nchunk2\n", recorder.Body.String())
@@ -807,7 +807,7 @@ func TestWriteResponse(t *testing.T) {
 			Body:          nil,
 		}
 
-		p.writeResponse(recorder, resp)
+		require.NoError(t, p.writeResponse(recorder, resp))
 
 		require.Equal(t, http.StatusNoContent, recorder.Code)
 		require.Empty(t, recorder.Body.String())
