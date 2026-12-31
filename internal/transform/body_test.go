@@ -1,9 +1,11 @@
 package transform
 
 import (
+	"errors"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -194,4 +196,43 @@ func TestBufferedBodyFromBytes(t *testing.T) {
 	data, err = io.ReadAll(body)
 	require.NoError(t, err)
 	require.Equal(t, "pre-buffered", string(data))
+}
+
+func TestBufferedBody_ReadComplete(t *testing.T) {
+	errRead := errors.New("read failed")
+	tests := []struct {
+		name          string
+		body          io.Reader
+		maxBytes      int64
+		want          string
+		wantTruncated bool
+		wantErr       error
+	}{
+		{name: "under limit", body: strings.NewReader("hi"), maxBytes: 5, want: "hi"},
+		{name: "exactly at limit", body: strings.NewReader("hello"), maxBytes: 5, want: "hello"},
+		{name: "over limit", body: strings.NewReader("hello!"), maxBytes: 5, want: "hello", wantTruncated: true},
+		{name: "unlimited", body: strings.NewReader("hello world"), want: "hello world"},
+		{name: "error before limit", body: io.MultiReader(strings.NewReader("hi"), iotest.ErrReader(errRead)), maxBytes: 5, wantErr: errRead},
+		{name: "error at limit", body: io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(errRead)), maxBytes: 5, wantErr: errRead},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, truncated, err := NewBufferedBody(io.NopCloser(tc.body), tc.maxBytes).ReadComplete()
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.want, string(got))
+			require.Equal(t, tc.wantTruncated, truncated)
+		})
+	}
+}
+
+func TestBufferedBody_ReadCompleteAfterIgnoredReadError(t *testing.T) {
+	errRead := errors.New("read failed")
+	body := NewBufferedBody(io.NopCloser(io.MultiReader(strings.NewReader("hi"), iotest.ErrReader(errRead))), 5)
+	_, err := io.ReadAll(body)
+	require.ErrorIs(t, err, errRead)
+	body.Reset()
+
+	_, _, err = body.ReadComplete()
+	require.ErrorIs(t, err, errRead)
 }

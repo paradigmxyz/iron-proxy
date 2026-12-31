@@ -19,10 +19,11 @@ import (
 // only the first maxBytes, and StreamingReader() forwards the rest.
 type BufferedBody struct {
 	once     sync.Once
-	mu       sync.Mutex // protects original, rest, data, and pos
+	mu       sync.Mutex // protects original, rest, data, readErr, and pos
 	original io.ReadCloser
 	rest     io.ReadCloser // bytes beyond maxBytes, unread by transforms
 	data     []byte
+	readErr  error // why data is incomplete, if reading original failed
 	pos      int
 	maxBytes int64
 }
@@ -76,8 +77,8 @@ func (b *BufferedBody) buffer() error {
 		if b.maxBytes > 0 {
 			r = io.LimitReader(r, b.maxBytes)
 		}
-		data, readErr := io.ReadAll(r)
-		err = readErr
+		var data []byte
+		data, err = io.ReadAll(r)
 		var rest io.ReadCloser
 		if err == nil && b.maxBytes > 0 && int64(len(data)) == b.maxBytes {
 			rest = orig
@@ -86,6 +87,7 @@ func (b *BufferedBody) buffer() error {
 		}
 		b.mu.Lock()
 		b.data = data
+		b.readErr = err
 		b.rest = rest
 		b.original = nil
 		b.mu.Unlock()
@@ -99,6 +101,29 @@ func (b *BufferedBody) Truncated() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.rest != nil
+}
+
+// ReadComplete reads the body for a transform that needs all of it, such as a
+// request signer. truncated reports whether the body is longer than maxBytes;
+// unlike Truncated, it is false for a body of exactly maxBytes. Checking that
+// can consume one byte StreamingReader would have forwarded, so the caller must
+// replace or reject the body afterwards. Unlike Read, it also returns a read
+// error that an earlier transform already got and ignored.
+func (b *BufferedBody) ReadComplete() (data []byte, truncated bool, err error) {
+	data, err = io.ReadAll(b)
+	if err == nil {
+		b.mu.Lock()
+		err = b.readErr
+		b.mu.Unlock()
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	n, err := io.CopyN(io.Discard, b.StreamingReader(), 1)
+	if err != nil && err != io.EOF {
+		return nil, false, err
+	}
+	return data, n > 0, nil
 }
 
 // ReplaceBuffered replaces the bytes transforms can see and rewinds the body.

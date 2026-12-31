@@ -6,12 +6,10 @@
 // set of request headers. The same transform configures cleanly for
 // FalconX-, Coinbase Prime-, and similar venue auth schemes.
 //
-// Because a truncated request body would produce an invalid signature, the
-// transform rejects any request whose body cannot be verified intact: a body
-// that came up short of its Content-Length (truncated by the proxy's global
-// max_request_body_bytes), or — by default — a chunked body whose length
-// the proxy cannot verify. Set allow_chunked_body: true to opt out of the
-// chunked-body check.
+// Only a complete request body can be signed, so the transform rejects a body
+// longer than the proxy's global max_request_body_bytes and by default any
+// chunked body. Set allow_chunked_body: true to sign chunked bodies up to that
+// limit.
 //
 // Like all header-injecting transforms this requires MITM mode; sni-only
 // mode has no method, path, or body to sign.
@@ -27,7 +25,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -282,9 +279,8 @@ func (h *HMACSign) TransformResponse(context.Context, *transform.TransformContex
 }
 
 // readBodyForSigning buffers the request body and verifies it was not silently
-// truncated by the proxy's global max_request_body_bytes cap. A truncated body
-// would produce a signature the upstream venue rejects, which is harder to
-// debug than a clean proxy-side rejection.
+// truncated by the proxy's global max_request_body_bytes cap. Signing the
+// truncated prefix would forward a partial body with a valid signature.
 //
 // Returns (body, true, nil) when safe to sign. Otherwise returns
 // (nil, false, rejectResult) — the caller should propagate rejectResult.
@@ -301,7 +297,7 @@ func (h *HMACSign) readBodyForSigning(tctx *transform.TransformContext, req *htt
 		return nil, true, nil
 	}
 
-	body, err := io.ReadAll(req.Body)
+	body, truncated, err := transform.RequireBufferedBody(req.Body).ReadComplete()
 	if err != nil {
 		tctx.Annotate("rejected", "body_read_failed")
 		tctx.Annotate("error", err.Error())
@@ -312,23 +308,21 @@ func (h *HMACSign) readBodyForSigning(tctx *transform.TransformContext, req *htt
 	}
 
 	switch {
-	case req.ContentLength >= 0 && int64(len(body)) < req.ContentLength:
-		// BufferedBody silently truncates at maxBytes; len(body) shorter than
-		// the client-declared Content-Length is unambiguous evidence.
+	case req.ContentLength < 0 && !h.allowChunkedBody:
+		// Chunked / unknown length: no declared length to check the body against.
+		tctx.Annotate("rejected", "chunked_body_not_allowed")
+		return nil, false, &transform.TransformResult{
+			Action:   transform.ActionReject,
+			Response: errorResponse(req, http.StatusBadRequest, "chunked_body_not_allowed"),
+		}
+
+	case truncated:
 		tctx.Annotate("rejected", "body_truncated")
 		tctx.Annotate("content_length", req.ContentLength)
 		tctx.Annotate("buffered_length", len(body))
 		return nil, false, &transform.TransformResult{
 			Action:   transform.ActionReject,
 			Response: errorResponse(req, http.StatusRequestEntityTooLarge, "body_truncated"),
-		}
-
-	case req.ContentLength < 0 && !h.allowChunkedBody:
-		// Chunked / unknown length: cannot prove the body wasn't truncated.
-		tctx.Annotate("rejected", "chunked_body_not_allowed")
-		return nil, false, &transform.TransformResult{
-			Action:   transform.ActionReject,
-			Response: errorResponse(req, http.StatusBadRequest, "chunked_body_not_allowed"),
 		}
 
 	case req.ContentLength < 0 && h.allowChunkedBody:
