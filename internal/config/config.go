@@ -206,7 +206,7 @@ type ControlPlane struct {
 }
 
 // Tenancy configures tenancy mode: one proxy serving many tenants, each
-// identified per tunnel by an Ed25519 tenant token in Proxy-Authorization and
+// identified per tunnel by a signed tenant token in Proxy-Authorization and
 // served the config the control plane returns for that token. The public keys
 // tokens are verified with come from the IRON_TENANT_PUBLIC_KEYS environment
 // variable (one or more PEM blocks), never from the config file.

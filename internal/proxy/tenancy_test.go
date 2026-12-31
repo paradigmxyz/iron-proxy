@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -165,7 +166,7 @@ func startTenancyProxy(t *testing.T) *tenancyFixture {
 	certs, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour, certcache.KeyAlgorithmECDSAP256)
 	require.NoError(t, err)
 	cache := tenancy.New(tenancy.Options{
-		Verifier:          tenancy.NewVerifier([]ed25519.PublicKey{public}, tenancyIssuer, tenancyAudience),
+		Verifier:          tenancy.NewVerifier([]crypto.PublicKey{public}, tenancyIssuer, tenancyAudience),
 		URL:               cp.server.URL,
 		ControlPlaneToken: tenancyCPToken,
 		FreshFor:          time.Minute,
@@ -420,7 +421,7 @@ func TestTenancy_OpenTunnelsFollowRefreshAndRefusal(t *testing.T) {
 	fx := startTenancyProxy(t)
 	// A cache that refreshes immediately, so each request refetches.
 	fx.proxy.tenancy = tenancy.New(tenancy.Options{
-		Verifier:          tenancy.NewVerifier([]ed25519.PublicKey{fx.key.Public().(ed25519.PublicKey)}, tenancyIssuer, tenancyAudience),
+		Verifier:          tenancy.NewVerifier([]crypto.PublicKey{fx.key.Public().(ed25519.PublicKey)}, tenancyIssuer, tenancyAudience),
 		URL:               fx.cp.server.URL,
 		ControlPlaneToken: tenancyCPToken,
 		FreshFor:          time.Nanosecond,
@@ -467,7 +468,7 @@ func TestTenancy_PipelinesNeverSeeTheTenantToken(t *testing.T) {
 	fx := startTenancyProxy(t)
 	spy := &headerSpy{}
 	fx.proxy.tenancy = tenancy.New(tenancy.Options{
-		Verifier:          tenancy.NewVerifier([]ed25519.PublicKey{fx.key.Public().(ed25519.PublicKey)}, tenancyIssuer, tenancyAudience),
+		Verifier:          tenancy.NewVerifier([]crypto.PublicKey{fx.key.Public().(ed25519.PublicKey)}, tenancyIssuer, tenancyAudience),
 		URL:               fx.cp.server.URL,
 		ControlPlaneToken: tenancyCPToken,
 		FreshFor:          time.Minute,

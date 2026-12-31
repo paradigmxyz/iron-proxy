@@ -2,6 +2,7 @@ package tenancy
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
@@ -148,7 +149,7 @@ type cacheFixture struct {
 func newCacheFixture(t *testing.T, url string, pub ed25519.PublicKey, freshFor, staleFor time.Duration) *cacheFixture {
 	t.Helper()
 	clock := newFakeClock(testEpoch)
-	verifier := NewVerifier([]ed25519.PublicKey{pub}, testIssuer, testAudience)
+	verifier := NewVerifier([]crypto.PublicKey{pub}, testIssuer, testAudience)
 	verifier.now = clock.Now
 	buildCalls := &atomic.Int32{}
 	cache := New(Options{

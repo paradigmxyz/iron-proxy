@@ -1,17 +1,23 @@
 // Package tenancy implements tenancy mode: one proxy serving many tenants.
 //
-// A tenant presents a tenant token (an EdDSA/Ed25519 JWT minted by the
-// control plane's API) as `Proxy-Authorization: Bearer <token>` on every
-// CONNECT. The proxy verifies it, fetches that token's config from the
-// control plane (authenticated with the proxy's own credential; the tenant
-// token only selects whose config, so the token alone never yields one), and
-// runs the tunnel's requests through the pipeline built from it. The proxy
-// never interprets who a tenant is: the control plane decides what config a
-// token gets.
+// A tenant presents a tenant token (a signed JWT minted by the control plane's
+// API using ES384, ES512, ML-DSA-44/65/87, or EdDSA) as
+// `Proxy-Authorization: Bearer <token>` on every CONNECT. The proxy verifies
+// it, fetches that token's config from the control plane (authenticated with
+// the proxy's own credential; the tenant token only selects whose config, so
+// the token alone never yields one), and runs the tunnel's requests through
+// the pipeline built from it. The proxy never interprets who a tenant is: the
+// control plane decides what config a token gets.
 package tenancy
 
 import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -19,15 +25,17 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 
 	"github.com/ironsh/iron-proxy/internal/tenant"
 )
 
-// PublicKeysEnv names the environment variable holding the Ed25519 public
-// keys (one or more SPKI PEM blocks) tenant tokens are verified with.
-// Several keys allow rotation: a token verifies if any key accepts it.
+// PublicKeysEnv names the environment variable holding the public keys (one or
+// more SPKI PEM blocks: ECDSA P-384/P-521, ML-DSA-44/65/87, or Ed25519) tenant
+// tokens are verified with. Several keys allow rotation: a token verifies if
+// any key matching its algorithm accepts it.
 const PublicKeysEnv = "IRON_TENANT_PUBLIC_KEYS"
 
 // leeway tolerates clock skew between the token's minter and the proxy.
@@ -37,9 +45,11 @@ const leeway = 30 * time.Second
 // token cannot be minted to live forever.
 const maxLifetime = 24 * time.Hour
 
-// ParsePublicKeys parses one or more PEM-encoded Ed25519 public keys.
-func ParsePublicKeys(data string) ([]ed25519.PublicKey, error) {
-	var keys []ed25519.PublicKey
+// ParsePublicKeys parses one or more SPKI PEM-encoded public keys supported
+// for tenant token verification (ECDSA P-384/P-521, ML-DSA-44/65/87, or
+// Ed25519).
+func ParsePublicKeys(data string) ([]crypto.PublicKey, error) {
+	var keys []crypto.PublicKey
 	rest := []byte(data)
 	for {
 		var block *pem.Block
@@ -54,21 +64,84 @@ func ParsePublicKeys(data string) ([]ed25519.PublicKey, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parsing public key: %w", err)
 		}
-		key, ok := parsed.(ed25519.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("public key is %T, want Ed25519", parsed)
+		if _, err := keyAlgorithm(parsed); err != nil {
+			return nil, err
 		}
-		keys = append(keys, key)
+		keys = append(keys, parsed)
 	}
 	if len(keys) == 0 {
 		return nil, errors.New("no PEM public keys found")
 	}
+	if len(bytes.TrimSpace(rest)) != 0 || strings.Count(data, "-----BEGIN ") != len(keys) {
+		return nil, errors.New("malformed or trailing data in PEM public keys")
+	}
 	return keys, nil
+}
+
+func keyAlgorithm(pub crypto.PublicKey) (string, error) {
+	switch k := pub.(type) {
+	case ed25519.PublicKey:
+		return "EdDSA", nil
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P384():
+			return "ES384", nil
+		case elliptic.P521():
+			return "ES512", nil
+		default:
+			return "", fmt.Errorf("unsupported ECDSA curve %s, want P-384 or P-521", k.Curve.Params().Name)
+		}
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA44():
+			return "ML-DSA-44", nil
+		case mldsa.MLDSA65():
+			return "ML-DSA-65", nil
+		case mldsa.MLDSA87():
+			return "ML-DSA-87", nil
+		default:
+			return "", fmt.Errorf("unsupported ML-DSA parameters %v", k.Parameters())
+		}
+	default:
+		return "", fmt.Errorf("unsupported public key type %T", pub)
+	}
+}
+
+type verifyKey struct {
+	alg string
+	key crypto.PublicKey
+}
+
+func verifySignature(vk verifyKey, signed, signature []byte) bool {
+	switch k := vk.key.(type) {
+	case ed25519.PublicKey:
+		return len(signature) == ed25519.SignatureSize && ed25519.Verify(k, signed, signature)
+	case *ecdsa.PublicKey:
+		if vk.alg == "ES384" {
+			digest := sha512.Sum384(signed)
+			return verifyECDSARaw(k, digest[:], signature, 48)
+		}
+		digest := sha512.Sum512(signed)
+		return verifyECDSARaw(k, digest[:], signature, 66)
+	case *mldsa.PublicKey:
+		return mldsa.Verify(k, signed, signature, nil) == nil
+	default:
+		return false
+	}
+}
+
+func verifyECDSARaw(pub *ecdsa.PublicKey, digest, signature []byte, coordSize int) bool {
+	if len(signature) != 2*coordSize {
+		return false
+	}
+	r := new(big.Int).SetBytes(signature[:coordSize])
+	s := new(big.Int).SetBytes(signature[coordSize:])
+	return ecdsa.Verify(pub, digest, r, s)
 }
 
 // Verifier checks tenant tokens.
 type Verifier struct {
-	keys     []ed25519.PublicKey
+	keys     []verifyKey
 	issuer   string
 	audience string
 	now      func() time.Time
@@ -76,8 +149,16 @@ type Verifier struct {
 
 // NewVerifier returns a Verifier accepting tokens signed by any of keys and
 // carrying the given issuer and audience.
-func NewVerifier(keys []ed25519.PublicKey, issuer, audience string) *Verifier {
-	return &Verifier{keys: keys, issuer: issuer, audience: audience, now: time.Now}
+func NewVerifier(keys []crypto.PublicKey, issuer, audience string) *Verifier {
+	resolved := make([]verifyKey, 0, len(keys))
+	for _, key := range keys {
+		alg, err := keyAlgorithm(key)
+		if err != nil {
+			continue
+		}
+		resolved = append(resolved, verifyKey{alg: alg, key: key})
+	}
+	return &Verifier{keys: resolved, issuer: issuer, audience: audience, now: time.Now}
 }
 
 type header struct {
@@ -101,28 +182,33 @@ var errInvalid = errors.New("invalid tenant token")
 // Verify checks raw's signature, issuer, audience and validity window, and
 // returns the verified token.
 func (v *Verifier) Verify(raw string) (*tenant.Token, error) {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
+	if strings.Count(raw, ".") != 2 {
 		return nil, fmt.Errorf("%w: not a JWT", errInvalid)
 	}
+	parts := strings.Split(raw, ".")
 	var h header
 	if err := decodeSegment(parts[0], &h); err != nil {
 		return nil, fmt.Errorf("%w: header: %v", errInvalid, err)
 	}
-	if h.Alg != "EdDSA" {
-		return nil, fmt.Errorf("%w: alg %q, want EdDSA", errInvalid, h.Alg)
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(signature) != ed25519.SignatureSize {
+	signature, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
+	if err != nil || len(signature) == 0 {
 		return nil, fmt.Errorf("%w: malformed signature", errInvalid)
 	}
 	signed := []byte(parts[0] + "." + parts[1])
+	matchedAlg := false
 	verified := false
 	for _, key := range v.keys {
-		if ed25519.Verify(key, signed, signature) {
+		if key.alg != h.Alg {
+			continue
+		}
+		matchedAlg = true
+		if verifySignature(key, signed, signature) {
 			verified = true
 			break
 		}
+	}
+	if !matchedAlg {
+		return nil, fmt.Errorf("%w: no key for alg %q", errInvalid, h.Alg)
 	}
 	if !verified {
 		return nil, fmt.Errorf("%w: signature", errInvalid)
@@ -170,7 +256,7 @@ func (v *Verifier) Verify(raw string) (*tenant.Token, error) {
 }
 
 func decodeSegment(segment string, into any) error {
-	data, err := base64.RawURLEncoding.DecodeString(segment)
+	data, err := base64.RawURLEncoding.Strict().DecodeString(segment)
 	if err != nil {
 		return errors.New("not base64url")
 	}
