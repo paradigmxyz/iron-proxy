@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -195,6 +196,11 @@ func configDigest(rules, secrets, transforms json.RawMessage) string {
 }
 
 func tokenKey(raw string) string {
+	// Key on the signed header.payload portion so malleable ECDSA signatures
+	// for the same verified token map to a single cache entry.
+	if idx := strings.LastIndexByte(raw, '.'); idx >= 0 {
+		raw = raw[:idx]
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }

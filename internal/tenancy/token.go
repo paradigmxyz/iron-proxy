@@ -11,6 +11,7 @@
 package tenancy
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -71,6 +72,9 @@ func ParsePublicKeys(data string) ([]crypto.PublicKey, error) {
 	if len(keys) == 0 {
 		return nil, errors.New("no PEM public keys found")
 	}
+	if len(bytes.TrimSpace(rest)) != 0 || strings.Count(data, "-----BEGIN ") != len(keys) {
+		return nil, errors.New("malformed or trailing data in PEM public keys")
+	}
 	return keys, nil
 }
 
@@ -103,25 +107,22 @@ func keyAlgorithm(pub crypto.PublicKey) (string, error) {
 	}
 }
 
-func verifySignature(pub crypto.PublicKey, alg string, signed, signature []byte) bool {
-	keyAlg, err := keyAlgorithm(pub)
-	if err != nil || keyAlg != alg {
-		return false
-	}
-	switch k := pub.(type) {
+type verifyKey struct {
+	alg string
+	key crypto.PublicKey
+}
+
+func verifySignature(vk verifyKey, signed, signature []byte) bool {
+	switch k := vk.key.(type) {
 	case ed25519.PublicKey:
 		return len(signature) == ed25519.SignatureSize && ed25519.Verify(k, signed, signature)
 	case *ecdsa.PublicKey:
-		switch alg {
-		case "ES384":
+		if vk.alg == "ES384" {
 			digest := sha512.Sum384(signed)
 			return verifyECDSARaw(k, digest[:], signature, 48)
-		case "ES512":
-			digest := sha512.Sum512(signed)
-			return verifyECDSARaw(k, digest[:], signature, 66)
-		default:
-			return false
 		}
+		digest := sha512.Sum512(signed)
+		return verifyECDSARaw(k, digest[:], signature, 66)
 	case *mldsa.PublicKey:
 		return mldsa.Verify(k, signed, signature, nil) == nil
 	default:
@@ -138,18 +139,9 @@ func verifyECDSARaw(pub *ecdsa.PublicKey, digest, signature []byte, coordSize in
 	return ecdsa.Verify(pub, digest, r, s)
 }
 
-func isSupportedAlg(alg string) bool {
-	switch alg {
-	case "ES384", "ES512", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "EdDSA":
-		return true
-	default:
-		return false
-	}
-}
-
 // Verifier checks tenant tokens.
 type Verifier struct {
-	keys     []crypto.PublicKey
+	keys     []verifyKey
 	issuer   string
 	audience string
 	now      func() time.Time
@@ -158,7 +150,15 @@ type Verifier struct {
 // NewVerifier returns a Verifier accepting tokens signed by any of keys and
 // carrying the given issuer and audience.
 func NewVerifier(keys []crypto.PublicKey, issuer, audience string) *Verifier {
-	return &Verifier{keys: keys, issuer: issuer, audience: audience, now: time.Now}
+	resolved := make([]verifyKey, 0, len(keys))
+	for _, key := range keys {
+		alg, err := keyAlgorithm(key)
+		if err != nil {
+			continue
+		}
+		resolved = append(resolved, verifyKey{alg: alg, key: key})
+	}
+	return &Verifier{keys: resolved, issuer: issuer, audience: audience, now: time.Now}
 }
 
 type header struct {
@@ -182,28 +182,33 @@ var errInvalid = errors.New("invalid tenant token")
 // Verify checks raw's signature, issuer, audience and validity window, and
 // returns the verified token.
 func (v *Verifier) Verify(raw string) (*tenant.Token, error) {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
+	if strings.Count(raw, ".") != 2 {
 		return nil, fmt.Errorf("%w: not a JWT", errInvalid)
 	}
+	parts := strings.Split(raw, ".")
 	var h header
 	if err := decodeSegment(parts[0], &h); err != nil {
 		return nil, fmt.Errorf("%w: header: %v", errInvalid, err)
 	}
-	if !isSupportedAlg(h.Alg) {
-		return nil, fmt.Errorf("%w: unsupported alg %q", errInvalid, h.Alg)
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	signature, err := base64.RawURLEncoding.Strict().DecodeString(parts[2])
 	if err != nil || len(signature) == 0 {
 		return nil, fmt.Errorf("%w: malformed signature", errInvalid)
 	}
 	signed := []byte(parts[0] + "." + parts[1])
+	matchedAlg := false
 	verified := false
 	for _, key := range v.keys {
-		if verifySignature(key, h.Alg, signed, signature) {
+		if key.alg != h.Alg {
+			continue
+		}
+		matchedAlg = true
+		if verifySignature(key, signed, signature) {
 			verified = true
 			break
 		}
+	}
+	if !matchedAlg {
+		return nil, fmt.Errorf("%w: no key for alg %q", errInvalid, h.Alg)
 	}
 	if !verified {
 		return nil, fmt.Errorf("%w: signature", errInvalid)
@@ -251,7 +256,7 @@ func (v *Verifier) Verify(raw string) (*tenant.Token, error) {
 }
 
 func decodeSegment(segment string, into any) error {
-	data, err := base64.RawURLEncoding.DecodeString(segment)
+	data, err := base64.RawURLEncoding.Strict().DecodeString(segment)
 	if err != nil {
 		return errors.New("not base64url")
 	}
