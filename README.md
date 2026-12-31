@@ -1205,9 +1205,10 @@ tenancy:
 proxy's control-plane token and the tenant token travel on that hop, so prefer
 `https` or a private network; over plain `http` they are sent in cleartext.
 
-The Ed25519 public keys that verify tenant tokens come from
-`IRON_TENANT_PUBLIC_KEYS`, never the config file. The value is one or more
-SPKI PEM `PUBLIC KEY` blocks; more than one key allows rotation.
+The public keys that verify tenant tokens (ECDSA P-384/P-521,
+ML-DSA-44/65/87, or Ed25519) come from `IRON_TENANT_PUBLIC_KEYS`, never the
+config file. The value is one or more SPKI PEM `PUBLIC KEY` blocks; more than
+one key allows rotation.
 `IRON_TENANCY_ENABLED`, `IRON_TENANCY_TOKEN_ISSUER`,
 `IRON_TENANCY_TOKEN_AUDIENCE`, and `IRON_TENANCY_CONFIG_URL` override the
 corresponding config fields. The proxy authenticates to the config endpoint
@@ -1229,7 +1230,7 @@ curl -x http://172.20.0.2:8080 \
   https://httpbin.org/get
 ```
 
-A token is an EdDSA/Ed25519 JWT. It must carry the configured `iss` and `aud`,
+A token is an `ES384`, `ES512`, `ML-DSA-44`/`65`/`87`, or `EdDSA` JWT. It must carry the configured `iss` and `aud`,
 a non-empty `sub`, and an `exp`; `nbf` and `iat` are checked when present.
 Claims are checked with 30 seconds of clock-skew leeway. The token must expire
 no more than 24 hours ahead (plus that leeway), and any `exp`, `nbf`, or `iat`
