@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -365,6 +367,41 @@ func TestLoadCA_ECKey(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Test EC CA", caCert.Subject.CommonName)
 	require.NotNil(t, signer)
+}
+
+func TestLoadCA_KeyFileWithOtherBlocks(t *testing.T) {
+	cert, key := generateTestCA(t)
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+	// DER for the prime256v1 OID, as `openssl ecparam -name prime256v1 -genkey`
+	// writes it before the key.
+	params, err := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 10045, 3, 1, 7})
+	require.NoError(t, err)
+
+	paramsPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: params})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	cases := []struct {
+		name    string
+		keyFile []byte
+		wantErr string
+	}{
+		{name: "EC parameters before the key", keyFile: slices.Concat(paramsPEM, keyPEM)},
+		{name: "EC parameters only", keyFile: paramsPEM, wantErr: "no private key PEM block found in CA key"},
+		{name: "no PEM block", keyFile: []byte("not a key"), wantErr: "no private key PEM block found in CA key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			certPath, keyPath := writeTestCA(t, t.TempDir(), cert, cert.Raw, tc.keyFile)
+			_, signer, err := loadCA(certPath, keyPath)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, key.Equal(signer))
+		})
+	}
 }
 
 func TestGetOrCreate_GeneratesCert(t *testing.T) {

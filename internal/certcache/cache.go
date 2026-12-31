@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -239,9 +240,13 @@ func loadCA(certPath, keyPath string) (*x509.Certificate, crypto.Signer, error) 
 		return nil, nil, fmt.Errorf("reading CA key: %w", err)
 	}
 
-	keyBlock, _ := pem.Decode(keyPEM)
+	// Skip other blocks: `openssl ecparam -genkey` writes EC PARAMETERS first.
+	keyBlock, rest := pem.Decode(keyPEM)
+	for keyBlock != nil && keyBlock.Type != "PRIVATE KEY" && !strings.HasSuffix(keyBlock.Type, " PRIVATE KEY") {
+		keyBlock, rest = pem.Decode(rest)
+	}
 	if keyBlock == nil {
-		return nil, nil, fmt.Errorf("no PEM block found in CA key")
+		return nil, nil, fmt.Errorf("no private key PEM block found in CA key")
 	}
 
 	parsed, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
