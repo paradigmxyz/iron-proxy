@@ -74,7 +74,7 @@ func (p *Pipeline) ProcessRequest(ctx context.Context, tctx *TransformContext, r
 			if result.Response != nil {
 				return result.Response, nil
 			}
-			return forbiddenResponse(req), nil
+			return forbiddenResponse(req, t.Name()), nil
 		}
 	}
 	return nil, nil
@@ -112,7 +112,7 @@ func (p *Pipeline) ProcessResponse(ctx context.Context, tctx *TransformContext, 
 			if result.Response != nil {
 				return result.Response, nil
 			}
-			return forbiddenResponse(req), nil
+			return forbiddenResponse(req, t.Name()), nil
 		}
 	}
 	return resp, nil
@@ -125,17 +125,18 @@ func (p *Pipeline) EmitAudit(result *PipelineResult) {
 	}
 }
 
-func forbiddenResponse(req *http.Request) *http.Response {
+func forbiddenResponse(req *http.Request, rejectedBy string) *http.Response {
+	body := fmt.Sprintf("rejected by %s\n", rejectedBy)
 	return &http.Response{
 		StatusCode:    http.StatusForbidden,
 		Status:        "403 Forbidden",
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
-		Header:        http.Header{"Content-Type": {"text/plain"}},
-		Body:          http.NoBody,
+		Header:        http.Header{"Content-Type": {"text/plain; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
 		Request:       req,
-		ContentLength: 0,
+		ContentLength: int64(len(body)),
 	}
 }
 
