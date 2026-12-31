@@ -1,5 +1,5 @@
 FROM alpine:3.24
 ARG TARGETARCH
-RUN apk add --no-cache ca-certificates openssl
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates openssl
 COPY linux/${TARGETARCH}/iron-proxy /usr/local/bin/iron-proxy
 ENTRYPOINT ["iron-proxy"]
