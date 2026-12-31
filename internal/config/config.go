@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -128,6 +130,78 @@ type Proxy struct {
 	// already carry a non-empty User-Agent (e.g. omitted by the client or
 	// stripped by header_allowlist), replacing Go's default Go-http-client/*.
 	UserAgent string `yaml:"user_agent"`
+	// UDP configures the SOCKS5 UDP ASSOCIATE relay on the tunnel listener.
+	UDP UDP `yaml:"udp"`
+}
+
+// UDP configures the SOCKS5 UDP ASSOCIATE relay. It is off by default. When
+// on, a datagram leaves the proxy only if its port is in Ports, its
+// destination passes the transform pipeline the way a SOCKS5 CONNECT does,
+// and its address is public and outside upstream_deny_cidrs.
+type UDP struct {
+	Enabled bool        `yaml:"enabled"`
+	Ports   []PortRange `yaml:"ports"`
+	// MaxAssociationsPerClient caps concurrent associations per client IP.
+	MaxAssociationsPerClient int `yaml:"max_associations_per_client"`
+	// MaxDatagramBytes caps the payload of one datagram, in either direction.
+	// Larger datagrams are dropped.
+	MaxDatagramBytes int `yaml:"max_datagram_bytes"`
+	// IdleTimeout ends an association that relays no datagram for this long.
+	IdleTimeout Duration `yaml:"idle_timeout"`
+}
+
+// Defaults for the UDP relay limits.
+const (
+	DefaultUDPMaxAssociationsPerClient = 8
+	DefaultUDPMaxDatagramBytes         = 1500
+	DefaultUDPIdleTimeout              = 2 * time.Minute
+)
+
+// maxUDPPayload is the largest payload an IPv4 UDP datagram can carry.
+const maxUDPPayload = 65507
+
+// PortRange is an inclusive range of ports, written "3478" or "50000-50100".
+type PortRange struct {
+	First uint16
+	Last  uint16
+}
+
+// UnmarshalYAML parses "port" or "first-last".
+func (r *PortRange) UnmarshalYAML(value *yaml.Node) error {
+	var s string
+	if err := value.Decode(&s); err != nil {
+		return err
+	}
+	firstStr, lastStr, isRange := strings.Cut(s, "-")
+	if !isRange {
+		lastStr = firstStr
+	}
+	first, err := parsePort(firstStr)
+	if err != nil {
+		return fmt.Errorf("port range %q: %w", s, err)
+	}
+	last, err := parsePort(lastStr)
+	if err != nil {
+		return fmt.Errorf("port range %q: %w", s, err)
+	}
+	if last < first {
+		return fmt.Errorf("port range %q: last port is below first port", s)
+	}
+	*r = PortRange{First: first, Last: last}
+	return nil
+}
+
+func parsePort(s string) (uint16, error) {
+	n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 16)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("invalid port %q: must be 1 to 65535", s)
+	}
+	return uint16(n), nil
+}
+
+// Contains reports whether port is inside the range.
+func (r PortRange) Contains(port uint16) bool {
+	return port >= r.First && port <= r.Last
 }
 
 // CIDRList is a list of CIDR strings whose presence in YAML is distinguishable
@@ -319,6 +393,15 @@ func applyDefaults(cfg *Config) {
 		cfg.Proxy.UpstreamDenyCIDRs.Values = append([]string(nil), dnsguard.DefaultDenyCIDRs...)
 		cfg.Proxy.UpstreamDenyCIDRs.Set = true
 	}
+	if cfg.Proxy.UDP.MaxAssociationsPerClient == 0 {
+		cfg.Proxy.UDP.MaxAssociationsPerClient = DefaultUDPMaxAssociationsPerClient
+	}
+	if cfg.Proxy.UDP.MaxDatagramBytes == 0 {
+		cfg.Proxy.UDP.MaxDatagramBytes = DefaultUDPMaxDatagramBytes
+	}
+	if cfg.Proxy.UDP.IdleTimeout == 0 {
+		cfg.Proxy.UDP.IdleTimeout = Duration(DefaultUDPIdleTimeout)
+	}
 	if cfg.TLS.Mode == "" {
 		cfg.TLS.Mode = TLSModeMITM
 	}
@@ -394,6 +477,9 @@ func Validate(cfg *Config) error {
 	if err := validateTenancy(cfg); err != nil {
 		return err
 	}
+	if err := validateUDP(cfg); err != nil {
+		return err
+	}
 
 	if err := dnsguard.ValidateCIDRs(cfg.Proxy.UpstreamDenyCIDRs.Values); err != nil {
 		return fmt.Errorf("proxy.upstream_deny_cidrs: %w", err)
@@ -421,6 +507,31 @@ func Validate(cfg *Config) error {
 		}
 	}
 
+	return nil
+}
+
+// validateUDP checks the UDP relay block. The relay is reached through
+// SOCKS5 on the tunnel listener, and tenancy mode refuses SOCKS5 because it
+// has no place for a tenant token.
+func validateUDP(cfg *Config) error {
+	u := cfg.Proxy.UDP
+	if !u.Enabled {
+		return nil
+	}
+	switch {
+	case cfg.Proxy.TunnelListen == "":
+		return fmt.Errorf("proxy.udp requires proxy.tunnel_listen")
+	case cfg.Tenancy.Enabled:
+		return fmt.Errorf("proxy.udp cannot be used with tenancy: tenancy refuses SOCKS5")
+	case len(u.Ports) == 0:
+		return fmt.Errorf("proxy.udp.ports is required when proxy.udp is enabled")
+	case u.MaxAssociationsPerClient <= 0:
+		return fmt.Errorf("proxy.udp.max_associations_per_client must be positive")
+	case u.MaxDatagramBytes <= 0 || u.MaxDatagramBytes > maxUDPPayload:
+		return fmt.Errorf("proxy.udp.max_datagram_bytes must be 1 to %d", maxUDPPayload)
+	case u.IdleTimeout <= 0:
+		return fmt.Errorf("proxy.udp.idle_timeout must be positive")
+	}
 	return nil
 }
 

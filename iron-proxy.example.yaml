@@ -83,6 +83,17 @@ proxy:
   #   http_proxy: "http://proxy.corp:3128"
   #   https_proxy: "http://proxy.corp:3128"
   #   no_proxy: "localhost,127.0.0.1,.internal.example.com"
+  #
+  # SOCKS5 UDP ASSOCIATE relay on the tunnel listener. Off by default. A
+  # datagram is relayed only if its port is listed here, its destination
+  # passes the transform pipeline like a SOCKS5 CONNECT, and its address is
+  # public and outside upstream_deny_cidrs. Cannot be used with tenancy.
+  # udp:
+  #   enabled: true
+  #   ports: ["3478", "50000-50100"]   # required when enabled
+  #   max_associations_per_client: 8   # default
+  #   max_datagram_bytes: 1500         # default; larger datagrams are dropped
+  #   idle_timeout: "2m"               # default
 
 # TLS / MITM configuration
 tls:

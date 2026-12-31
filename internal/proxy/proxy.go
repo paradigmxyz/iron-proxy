@@ -18,9 +18,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -79,6 +81,14 @@ type Proxy struct {
 	// HTTP/2 replay buffers across concurrent requests.
 	replayBufferBudget replayBufferBudget
 	ready              func() bool
+
+	udp config.UDP
+	// udpClients counts open associations per client IP.
+	udpMu      sync.Mutex
+	udpClients map[netip.Addr]int
+	// udpPublicAddr is the fixed rule for UDP destination addresses.
+	// Overridable in tests, which relay to loopback.
+	udpPublicAddr func(netip.Addr) bool
 }
 
 const (
@@ -155,6 +165,9 @@ type Options struct {
 	// requests can never pass through un-transformed (leaking placeholder
 	// credentials upstream) during startup.
 	Ready func() bool
+	// UDP configures the SOCKS5 UDP ASSOCIATE relay. The zero value leaves
+	// it off.
+	UDP config.UDP
 }
 
 // New creates a new Proxy. In TLSModeMITM, certCache must be non-nil. In
@@ -188,6 +201,9 @@ func New(opts Options) *Proxy {
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
 		replayBufferBudget:   replayBufferBudget{limit: defaultReplayBufferBudgetBytes},
+		udp:                  opts.UDP,
+		udpClients:           make(map[netip.Addr]int),
+		udpPublicAddr:        isPublicUnicast,
 	}
 
 	p.httpServer = &http.Server{

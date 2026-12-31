@@ -23,7 +23,9 @@ import (
 	_ "github.com/ironsh/iron-proxy/internal/transform/allowlist"
 )
 
-func startTunnelProxy(t *testing.T, transforms []transform.Transformer) (*Proxy, string, *x509.CertPool) {
+// startTunnelProxy starts a tunnel listener. Each configure func runs on the
+// proxy before it accepts connections.
+func startTunnelProxy(t *testing.T, transforms []transform.Transformer, configure ...func(*Proxy)) (*Proxy, string, *x509.CertPool) {
 	t.Helper()
 
 	caCert, caKey := generateTestCA(t)
@@ -40,6 +42,9 @@ func startTunnelProxy(t *testing.T, transforms []transform.Transformer) (*Proxy,
 		Pipeline:   holder,
 		Logger:     testLogger(),
 	})
+	for _, f := range configure {
+		f(p)
+	}
 
 	// Start tunnel listener
 	tunnelLn, err := net.Listen("tcp", "127.0.0.1:0")

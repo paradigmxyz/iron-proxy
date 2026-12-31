@@ -861,6 +861,60 @@ export ALL_PROXY=socks5h://172.20.0.2:8080
 The SOCKS5 implementation supports no-auth only and accepts IPv4, IPv6,
 and domain name address types.
 
+#### SOCKS5 UDP relay
+
+The tunnel listener can also serve the SOCKS5 UDP ASSOCIATE command (RFC
+1928, section 7), so UDP leaves through the same policy gate as TCP. It is
+off by default. Without it, UDP ASSOCIATE is answered with "command not
+supported".
+
+```yaml
+proxy:
+  tunnel_listen: ":8080"
+  udp:
+    enabled: true
+    ports: ["3478", "50000-50100"] # required
+    max_associations_per_client: 8 # default
+    max_datagram_bytes: 1500 # default
+    idle_timeout: "2m" # default
+```
+
+The relay decides each destination on the first datagram sent to it, and
+keeps that decision for the life of the association. A denial caused by a
+transient failure (the proxy is not ready, a transform failed, or the name
+did not resolve) is decided again after one second. `udp.ports` applies to
+every host the allowlist admits, so list only the ports UDP needs. A
+destination is allowed only when all of these hold:
+
+- Its port is in `udp.ports`.
+- It passes the transform pipeline as a host-only request to `host:port`,
+  with audit mode `udp`. Nothing checks the datagrams later, so an
+  allowlist rule limited by `methods` or `paths` does not admit it. A
+  destination given as an IP matches only allowlist `cidrs`. A destination
+  given as a domain name matches allowlist `domains`. The proxy resolves
+  the name itself, and only after the pipeline allows it.
+- Its address is public. The relay refuses loopback, private, link-local
+  (including cloud metadata), multicast, CGNAT, and reserved addresses,
+  IPv6 forms that embed an IPv4 address (such as NAT64, 6to4, and Teredo),
+  and anything in `proxy.upstream_deny_cidrs`. A domain that resolves only
+  to such addresses is refused.
+- No upstream proxy applies to it. The relay cannot send UDP through the
+  upstream proxy, so it refuses the destination rather than bypass it.
+
+The relay accepts datagrams only from the IP of the SOCKS5 control
+connection, and only from one source port. It relays replies only from
+destinations the client has sent to. It drops fragmented datagrams
+(FRAG is not 0) and datagrams larger than `max_datagram_bytes`.
+
+An association ends when its control connection closes, when no datagram
+moves for `idle_timeout`, or when the proxy shuts down. Each destination
+decision emits an audit record with method `UDP`. Each association emits
+one record with method `UDP_ASSOCIATE` when it ends. It carries the
+datagram and byte counts and the dropped datagrams by reason.
+
+Tenancy mode refuses SOCKS5, so the UDP relay cannot be enabled with
+tenancy.
+
 ### TLS
 
 iron-proxy generates leaf certificates on the fly, signed by the CA you provide.

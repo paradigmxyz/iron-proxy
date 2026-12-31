@@ -64,6 +64,11 @@ const (
 	// ModeSSH means the event came from the SSH listener. Method carries the
 	// SSH operation and Path its detail (route, command, or subsystem).
 	ModeSSH
+
+	// ModeUDP means the request is a synthetic host-only stand-in for a
+	// SOCKS5 UDP relay destination. Method, path, headers, and body are all
+	// empty, and no inner request is checked later.
+	ModeUDP
 )
 
 // String returns the canonical string form of the mode.
@@ -75,6 +80,8 @@ func (m Mode) String() string {
 		return "sni-only"
 	case ModeSSH:
 		return "ssh"
+	case ModeUDP:
+		return "udp"
 	default:
 		return "unknown"
 	}

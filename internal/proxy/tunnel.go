@@ -253,7 +253,9 @@ func (p *Proxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) error {
 	if header[0] != 0x05 {
 		return fmt.Errorf("unexpected socks version in connect: %d", header[0])
 	}
-	if header[1] != 0x01 { // only CONNECT supported
+	cmd := header[1]
+	udpAssociate := cmd == 0x03 && p.udp.Enabled
+	if cmd != 0x01 && !udpAssociate { // CONNECT, and UDP ASSOCIATE when enabled
 		if err := p.socks5Reply(conn, 0x07); err != nil {
 			return fmt.Errorf("write command-not-supported: %w", err)
 		}
@@ -297,6 +299,9 @@ func (p *Proxy) handleSOCKS5(conn net.Conn, br *bufio.Reader) error {
 		return fmt.Errorf("read port: %w", err)
 	}
 	port := binary.BigEndian.Uint16(portBuf)
+	if udpAssociate {
+		return p.serveUDPAssociate(conn, br, port)
+	}
 	target := net.JoinHostPort(targetHost, strconv.Itoa(int(port)))
 
 	p.logger.Debug("tunnel SOCKS5 CONNECT", slog.String("target", target))
