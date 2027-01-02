@@ -29,21 +29,9 @@ type config struct {
 
 // HeaderAllowlist strips request headers not in the configured allowlist.
 type HeaderAllowlist struct {
-	matchers []headerMatcher
-	rules    []hostmatch.Rule // nil = apply to all requests
-}
-
-// headerMatcher matches a single allowlist entry. Exactly one of name or re is set.
-type headerMatcher struct {
-	name string
-	re   *regexp.Regexp
-}
-
-func (m headerMatcher) matches(canonical string) bool {
-	if m.re != nil {
-		return m.re.MatchString(canonical)
-	}
-	return m.name == canonical
+	exact   map[string]struct{}
+	regexes []*regexp.Regexp
+	rules   []hostmatch.Rule // nil = apply to all requests
 }
 
 func factory(cfg yaml.Node, _ *slog.Logger) (transform.Transformer, error) {
@@ -59,7 +47,7 @@ func newFromConfig(c config) (*HeaderAllowlist, error) {
 		return nil, fmt.Errorf("header_allowlist: at least one header is required")
 	}
 
-	matchers, err := parseHeaderMatchers(c.Headers)
+	exact, regexes, err := parseHeaderMatchers(c.Headers)
 	if err != nil {
 		return nil, err
 	}
@@ -69,26 +57,30 @@ func newFromConfig(c config) (*HeaderAllowlist, error) {
 		return nil, err
 	}
 
-	return &HeaderAllowlist{matchers: matchers, rules: rules}, nil
+	return &HeaderAllowlist{exact: exact, regexes: regexes, rules: rules}, nil
 }
 
 // parseHeaderMatchers compiles allowlist entries. Patterns delimited by
 // "/.../" are compiled as case-insensitive regular expressions matched against
 // canonical header names; all other entries are literal header names.
-func parseHeaderMatchers(patterns []string) ([]headerMatcher, error) {
-	matchers := make([]headerMatcher, 0, len(patterns))
+func parseHeaderMatchers(patterns []string) (map[string]struct{}, []*regexp.Regexp, error) {
+	var exact map[string]struct{}
+	var regexes []*regexp.Regexp
 	for _, p := range patterns {
 		if len(p) >= 2 && strings.HasPrefix(p, "/") && strings.HasSuffix(p, "/") {
 			re, err := regexp.Compile("(?i)" + p[1:len(p)-1])
 			if err != nil {
-				return nil, fmt.Errorf("header_allowlist: invalid headers regex %q: %w", p, err)
+				return nil, nil, fmt.Errorf("header_allowlist: invalid headers regex %q: %w", p, err)
 			}
-			matchers = append(matchers, headerMatcher{re: re})
+			regexes = append(regexes, re)
 			continue
 		}
-		matchers = append(matchers, headerMatcher{name: http.CanonicalHeaderKey(p)})
+		if exact == nil {
+			exact = make(map[string]struct{}, len(patterns))
+		}
+		exact[http.CanonicalHeaderKey(p)] = struct{}{}
 	}
-	return matchers, nil
+	return exact, regexes, nil
 }
 
 func (h *HeaderAllowlist) Name() string { return "header_allowlist" }
@@ -119,9 +111,17 @@ func (h *HeaderAllowlist) TransformResponse(_ context.Context, _ *transform.Tran
 }
 
 func (h *HeaderAllowlist) allowed(name string) bool {
+	if _, ok := h.exact[name]; ok {
+		return true
+	}
 	canonical := http.CanonicalHeaderKey(name)
-	for _, m := range h.matchers {
-		if m.matches(canonical) {
+	if canonical != name {
+		if _, ok := h.exact[canonical]; ok {
+			return true
+		}
+	}
+	for _, re := range h.regexes {
+		if re.MatchString(canonical) {
 			return true
 		}
 	}
