@@ -992,7 +992,9 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // case-insensitive token (per RFC 7230 §3.2.6 comma-separated values).
 func headerHasToken(h http.Header, name, token string) bool {
 	for _, v := range h.Values(name) {
-		for _, t := range strings.Split(v, ",") {
+		for v != "" {
+			var t string
+			t, v, _ = strings.Cut(v, ",")
 			if strings.EqualFold(strings.TrimSpace(t), token) {
 				return true
 			}
@@ -1003,7 +1005,8 @@ func headerHasToken(h http.Header, name, token string) bool {
 
 // hopByHopHeaders are the headers consumed at the connection boundary per
 // RFC 7230 §6.1, plus Proxy-Connection (a common non-standard variant).
-// These must not be forwarded to the upstream.
+// These must not be forwarded to the upstream. All entries are canonical
+// MIME header keys so they can be deleted directly from http.Header maps.
 var hopByHopHeaders = []string{
 	"Connection",
 	"Proxy-Connection",
@@ -1020,29 +1023,26 @@ var hopByHopHeaders = []string{
 // by the client's Connection header before the request is forwarded
 // upstream. Modeled after net/http/httputil.ReverseProxy.
 func sanitizeUpstreamHeaders(h http.Header) {
-	// Collect Connection-named tokens before deleting Connection itself.
-	var connectionTokens []string
-	for _, v := range h.Values("Connection") {
-		for _, t := range strings.Split(v, ",") {
-			t = strings.TrimSpace(t)
-			if t != "" {
-				connectionTokens = append(connectionTokens, t)
-			}
-		}
-	}
-
 	// Preserve TE: trailers for gRPC-over-HTTP/1.1 compatibility, matching
 	// net/http/httputil.ReverseProxy.
 	keepTrailers := headerHasToken(h, "Te", "trailers")
 
-	for _, name := range hopByHopHeaders {
-		h.Del(name)
+	// Delete Connection-named headers directly without allocating a token slice.
+	for _, v := range h["Connection"] {
+		for v != "" {
+			var t string
+			t, v, _ = strings.Cut(v, ",")
+			if t = strings.TrimSpace(t); t != "" {
+				h.Del(t)
+			}
+		}
 	}
-	for _, name := range connectionTokens {
-		h.Del(name)
+
+	for _, name := range hopByHopHeaders {
+		delete(h, name)
 	}
 	if keepTrailers {
-		h.Set("Te", "trailers")
+		h["Te"] = []string{"trailers"}
 	}
 }
 
