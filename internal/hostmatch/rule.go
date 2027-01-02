@@ -176,8 +176,16 @@ func isWildcard(methods []string) bool {
 
 // MatchAnyRule returns true if the request matches any rule in the list.
 func MatchAnyRule(rules []Rule, req *http.Request) bool {
-	for _, r := range rules {
-		if r.MatchesRequest(req) {
+	host := StripPort(req.Host)
+	for i := range rules {
+		r := &rules[i]
+		if r.RequireTLS && req.TLS == nil {
+			continue
+		}
+		if !r.matchesPort(req) {
+			continue
+		}
+		if r.matches(host, req.Method, req.URL.Path) {
 			return true
 		}
 	}
@@ -187,8 +195,13 @@ func MatchAnyRule(rules []Rule, req *http.Request) bool {
 // MatchAnyRuleHostAndPort returns true if the request matches any rule's
 // host/CIDR and port conditions, ignoring method, path, and require_tls.
 func MatchAnyRuleHostAndPort(rules []Rule, req *http.Request) bool {
-	for _, r := range rules {
-		if r.MatchesHostAndPort(req) {
+	host := StripPort(req.Host)
+	for i := range rules {
+		r := &rules[i]
+		if !r.matchesPort(req) {
+			continue
+		}
+		if r.Matcher.Matches(host) {
 			return true
 		}
 	}
