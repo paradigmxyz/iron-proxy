@@ -77,7 +77,9 @@ func IsCanonicalHost(host string) bool {
 
 // MatchGlob matches a domain against a glob pattern.
 // "*" matches any host. "*.example.com" matches any subdomain depth and
-// "example.com" itself. Matching is ASCII case-insensitive per RFC 4343;
+// "example.com" itself. Any other pattern uses path.Match syntax ("*", "?" and
+// "[a-z]"), where "*" and "?" also match dots. Matching is ASCII
+// case-insensitive per RFC 4343;
 // Unicode case folding is deliberately not applied (e.g. U+0130 must not
 // fold to "i").
 func MatchGlob(pattern, name string) bool {
