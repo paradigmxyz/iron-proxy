@@ -5,33 +5,70 @@ package hostmatch
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"path"
 	"strings"
 	"unicode/utf8"
 )
 
+type suffixPattern struct {
+	dotSuffix string // e.g. ".example.com"
+	bare      string // e.g. "example.com"
+}
+
 // Matcher checks whether a host matches a set of domain globs or, when the
 // host is a literal IP address, a set of CIDR ranges.
 type Matcher struct {
-	domains []string
-	cidrs   []*net.IPNet
+	wildcardAll bool
+	exact       map[string]struct{}
+	suffixes    []suffixPattern
+	globs       []string
+	cidrs       []netip.Prefix
 }
 
 // New creates a Matcher from domain globs and CIDR strings.
 func New(domains []string, cidrs []string) (*Matcher, error) {
-	nets := make([]*net.IPNet, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		_, ipNet, err := net.ParseCIDR(cidr)
-		if err != nil {
-			return nil, fmt.Errorf("parsing CIDR %q: %w", cidr, err)
+	m := &Matcher{}
+
+	for _, d := range domains {
+		pattern := ASCIILower(d)
+		if pattern == "*" {
+			m.wildcardAll = true
+			continue
 		}
-		nets = append(nets, ipNet)
+		if strings.HasPrefix(pattern, "*.") && !hasGlobMeta(pattern[2:]) {
+			m.suffixes = append(m.suffixes, suffixPattern{
+				dotSuffix: pattern[1:],
+				bare:      pattern[2:],
+			})
+			continue
+		}
+		if !hasGlobMeta(pattern) {
+			if m.exact == nil {
+				m.exact = make(map[string]struct{}, len(domains))
+			}
+			m.exact[pattern] = struct{}{}
+			continue
+		}
+		m.globs = append(m.globs, pattern)
 	}
 
-	return &Matcher{
-		domains: domains,
-		cidrs:   nets,
-	}, nil
+	if len(cidrs) > 0 {
+		m.cidrs = make([]netip.Prefix, 0, len(cidrs))
+		for _, cidr := range cidrs {
+			prefix, err := netip.ParsePrefix(cidr)
+			if err != nil {
+				return nil, fmt.Errorf("parsing CIDR %q: %w", cidr, err)
+			}
+			m.cidrs = append(m.cidrs, prefix.Masked())
+		}
+	}
+
+	return m, nil
+}
+
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[\\")
 }
 
 // Matches returns true if the host matches any domain glob, or — when the
@@ -42,16 +79,32 @@ func (m *Matcher) Matches(host string) bool {
 	if !IsCanonicalHost(host) {
 		return false
 	}
-	for _, pattern := range m.domains {
-		if MatchGlob(pattern, host) {
+	if m.wildcardAll {
+		return true
+	}
+
+	if len(m.exact) > 0 || len(m.suffixes) > 0 || len(m.globs) > 0 {
+		lower := ASCIILower(host)
+		if _, ok := m.exact[lower]; ok {
 			return true
+		}
+		for _, s := range m.suffixes {
+			if strings.HasSuffix(lower, s.dotSuffix) || lower == s.bare {
+				return true
+			}
+		}
+		for _, pattern := range m.globs {
+			if matched, _ := path.Match(pattern, lower); matched {
+				return true
+			}
 		}
 	}
 
-	if len(m.cidrs) > 0 {
-		if ip := net.ParseIP(host); ip != nil {
+	if len(m.cidrs) > 0 && len(host) > 0 && ((host[0] >= '0' && host[0] <= '9') || strings.IndexByte(host, ':') >= 0) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
 			for _, cidr := range m.cidrs {
-				if cidr.Contains(ip) {
+				if cidr.Contains(addr) {
 					return true
 				}
 			}
@@ -90,19 +143,27 @@ func MatchGlob(pattern, name string) bool {
 		suffix := pattern[1:] // ".example.com"
 		return strings.HasSuffix(name, suffix) || name == pattern[2:]
 	}
+	if !hasGlobMeta(pattern) {
+		return pattern == name
+	}
 	matched, _ := path.Match(pattern, name)
 	return matched
 }
 
 // ASCIILower lowercases ASCII A-Z without applying Unicode case folding.
 func ASCIILower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if 'A' <= c && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
+	for i := 0; i < len(s); i++ {
+		if 'A' <= s[i] && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if 'A' <= b[j] && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
 		}
 	}
-	return string(b)
+	return s
 }
 
 // StripPort removes the port from a host:port string. If there's no port,

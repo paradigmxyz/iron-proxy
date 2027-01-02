@@ -42,18 +42,10 @@ func factory(cfg yaml.Node, _ *slog.Logger) (transform.Transformer, error) {
 func newFromConfig(cfg allowlistConfig) (*Allowlist, error) {
 	var rules []hostmatch.Rule
 
-	// Flat domains → rules with no method/path restrictions.
-	for _, d := range cfg.Domains {
-		m, err := hostmatch.New([]string{d}, nil)
-		if err != nil {
-			return nil, err
-		}
-		rules = append(rules, hostmatch.Rule{Matcher: m})
-	}
-
-	// Flat CIDRs → rules with no method/path restrictions.
-	for _, c := range cfg.CIDRs {
-		m, err := hostmatch.New(nil, []string{c})
+	// Flat domains and CIDRs share one rule with no method/path restrictions so
+	// exact-domain lookups stay O(1) across the flat allowlist.
+	if len(cfg.Domains) > 0 || len(cfg.CIDRs) > 0 {
+		m, err := hostmatch.New(cfg.Domains, cfg.CIDRs)
 		if err != nil {
 			return nil, err
 		}
