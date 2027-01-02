@@ -86,7 +86,28 @@ func (b *bodyCapture) TransformRequest(_ context.Context, tctx *transform.Transf
 		return cont, nil
 	}
 	bb := transform.RequireBufferedBody(req.Body)
-	data, err := io.ReadAll(bb)
+	// Read at most maxRequestBodyBytes+1 bytes: one extra byte is enough to
+	// detect truncation without copying the entire body into memory.
+	limit := b.maxRequestBodyBytes + 1
+	var (
+		data []byte
+		err  error
+	)
+	if bufferedLen := bb.Len(); bufferedLen >= 0 {
+		bufSize := int64(bufferedLen)
+		if bufSize > limit {
+			bufSize = limit
+		}
+		buf := make([]byte, bufSize)
+		var n int
+		n, err = io.ReadFull(bb, buf)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			err = nil
+		}
+		data = buf[:n]
+	} else {
+		data, err = io.ReadAll(io.LimitReader(bb, limit))
+	}
 	if err != nil {
 		tctx.Annotate("body_capture_error", err.Error())
 		return cont, nil
