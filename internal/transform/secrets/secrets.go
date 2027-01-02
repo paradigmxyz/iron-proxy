@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -69,12 +68,14 @@ type resolvedSecret struct {
 	rules  []hostmatch.Rule
 
 	// replace mode fields
-	proxyValue   string
-	matchHeaders []headerMatcher // empty = all headers
-	matchBody    bool
-	matchPath    bool
-	matchQuery   bool
-	require      bool
+	proxyValue      string
+	proxyValueBytes []byte
+	matchHeaders    []headerMatcher // empty = all headers
+	hasRegexHeaders bool
+	matchBody       bool
+	matchPath       bool
+	matchQuery      bool
+	require         bool
 
 	// inject mode fields
 	injectHeader     string
@@ -97,6 +98,7 @@ func parseHeaderMatchers(patterns []string, ctx string) ([]headerMatcher, error)
 		return nil, nil
 	}
 	matchers := make([]headerMatcher, 0, len(patterns))
+	seenLiterals := make(map[string]struct{}, len(patterns))
 	for _, p := range patterns {
 		if len(p) >= 2 && strings.HasPrefix(p, "/") && strings.HasSuffix(p, "/") {
 			re, err := regexp.Compile("(?i)" + p[1:len(p)-1])
@@ -106,7 +108,12 @@ func parseHeaderMatchers(patterns []string, ctx string) ([]headerMatcher, error)
 			matchers = append(matchers, headerMatcher{re: re})
 			continue
 		}
-		matchers = append(matchers, headerMatcher{name: http.CanonicalHeaderKey(p)})
+		canonical := http.CanonicalHeaderKey(p)
+		if _, dup := seenLiterals[canonical]; dup {
+			continue
+		}
+		seenLiterals[canonical] = struct{}{}
+		matchers = append(matchers, headerMatcher{name: canonical})
 	}
 	return matchers, nil
 }
@@ -239,16 +246,25 @@ func newFromConfig(cfg secretsConfig, registry sourceBuilderRegistry) (*Secrets,
 			if err != nil {
 				return nil, err
 			}
+			hasRegex := false
+			for _, m := range matchers {
+				if m.re != nil {
+					hasRegex = true
+					break
+				}
+			}
 			resolved = append(resolved, resolvedSecret{
-				source:       source,
-				mode:         "replace",
-				proxyValue:   replace.ProxyValue,
-				matchHeaders: matchers,
-				matchBody:    replace.MatchBody,
-				matchPath:    replace.MatchPath,
-				matchQuery:   replace.MatchQuery,
-				require:      replace.Require,
-				rules:        rules,
+				source:          source,
+				mode:            "replace",
+				proxyValue:      replace.ProxyValue,
+				proxyValueBytes: []byte(replace.ProxyValue),
+				matchHeaders:    matchers,
+				hasRegexHeaders: hasRegex,
+				matchBody:       replace.MatchBody,
+				matchPath:       replace.MatchPath,
+				matchQuery:      replace.MatchQuery,
+				require:         replace.Require,
+				rules:           rules,
 			})
 		}
 	}
@@ -466,30 +482,52 @@ func (s *Secrets) TransformResponse(_ context.Context, _ *transform.TransformCon
 
 func (s *Secrets) swapHeaders(req *http.Request, sec *resolvedSecret, realValue string) []string {
 	var locations []string
+	swapValues := func(canonical string, vals []string) {
+		for i, v := range vals {
+			if replaced, ok := swapHeaderValue(canonical, v, sec.proxyValue, realValue); ok {
+				vals[i] = replaced
+				locations = append(locations, "header:"+canonical)
+			}
+		}
+	}
+
 	if len(sec.matchHeaders) == 0 {
 		for name, vals := range req.Header {
-			for i, v := range vals {
-				if headerContains(name, v, sec.proxyValue) {
-					req.Header[name][i] = replaceInHeader(name, v, sec.proxyValue, realValue)
-					locations = append(locations, "header:"+name)
-				}
+			swapValues(name, vals)
+		}
+		return locations
+	}
+
+	// Literal matchers are deduplicated at config load time, and a single
+	// regex matcher visits each header in req.Header at most once. Only
+	// allocate a dedup set when multiple matchers include at least one regex.
+	if !sec.hasRegexHeaders {
+		for _, m := range sec.matchHeaders {
+			if vals := req.Header[m.name]; len(vals) > 0 {
+				swapValues(m.name, vals)
 			}
 		}
 		return locations
 	}
 
-	processed := make(map[string]struct{})
+	if len(sec.matchHeaders) == 1 {
+		re := sec.matchHeaders[0].re
+		for name, vals := range req.Header {
+			if re.MatchString(name) {
+				swapValues(name, vals)
+			}
+		}
+		return locations
+	}
+
+	processed := make(map[string]struct{}, len(sec.matchHeaders))
 	swap := func(canonical string) {
 		if _, done := processed[canonical]; done {
 			return
 		}
 		processed[canonical] = struct{}{}
-		vals := req.Header[canonical]
-		for i, v := range vals {
-			if headerContains(canonical, v, sec.proxyValue) {
-				vals[i] = replaceInHeader(canonical, v, sec.proxyValue, realValue)
-				locations = append(locations, "header:"+canonical)
-			}
+		if vals := req.Header[canonical]; len(vals) > 0 {
+			swapValues(canonical, vals)
 		}
 	}
 	for _, m := range sec.matchHeaders {
@@ -506,29 +544,24 @@ func (s *Secrets) swapHeaders(req *http.Request, sec *resolvedSecret, realValue 
 	return locations
 }
 
-// replaceInHeader performs a secret replacement in a header value. For
-// Authorization headers with HTTP Basic auth, the base64 payload is decoded
-// before replacement and re-encoded after.
-func replaceInHeader(headerName, value, proxyValue, realValue string) string {
+// swapHeaderValue replaces proxyValue with realValue in a single header value,
+// reporting whether any replacement occurred. For Authorization headers with
+// HTTP Basic auth, the base64 payload is decoded once, checked, replaced, and
+// re-encoded.
+func swapHeaderValue(headerName, value, proxyValue, realValue string) (string, bool) {
 	if strings.EqualFold(headerName, "Authorization") {
 		if decoded, ok := decodeBasicAuth(value); ok {
+			if !strings.Contains(decoded, proxyValue) {
+				return value, false
+			}
 			replaced := strings.ReplaceAll(decoded, proxyValue, realValue)
-			return "Basic " + base64.StdEncoding.EncodeToString([]byte(replaced))
+			return "Basic " + base64.StdEncoding.EncodeToString([]byte(replaced)), true
 		}
 	}
-	return strings.ReplaceAll(value, proxyValue, realValue)
-}
-
-// headerContains checks whether a header value contains the proxy token.
-// For Authorization headers with HTTP Basic auth, the base64 payload is
-// decoded before checking.
-func headerContains(headerName, value, proxyValue string) bool {
-	if strings.EqualFold(headerName, "Authorization") {
-		if decoded, ok := decodeBasicAuth(value); ok {
-			return strings.Contains(decoded, proxyValue)
-		}
+	if !strings.Contains(value, proxyValue) {
+		return value, false
 	}
-	return strings.Contains(value, proxyValue)
+	return strings.ReplaceAll(value, proxyValue, realValue), true
 }
 
 // decodeBasicAuth extracts and base64-decodes the payload from a "Basic ..."
@@ -608,19 +641,21 @@ func (s *Secrets) swapBody(req *http.Request, sec *resolvedSecret, realValue str
 		return ""
 	}
 
-	data, err := io.ReadAll(req.Body)
+	body := transform.RequireBufferedBody(req.Body)
+	data, err := body.Bytes()
 	if err != nil {
 		return ""
 	}
 
-	if !bytes.Contains(data, []byte(sec.proxyValue)) {
-		// Rewind so the next body-matching secret can read it without dropping
-		// bytes beyond max_request_body_bytes.
-		transform.RequireBufferedBody(req.Body).Reset()
+	proxyBytes := sec.proxyValueBytes
+	if len(proxyBytes) == 0 {
+		proxyBytes = []byte(sec.proxyValue)
+	}
+	if !bytes.Contains(data, proxyBytes) {
 		return ""
 	}
 
-	replaced := bytes.ReplaceAll(data, []byte(sec.proxyValue), []byte(realValue))
-	transform.RequireBufferedBody(req.Body).ReplaceBuffered(replaced)
+	replaced := bytes.ReplaceAll(data, proxyBytes, []byte(realValue))
+	body.ReplaceBuffered(replaced)
 	return "body"
 }

@@ -62,6 +62,23 @@ func (b *BufferedBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// Bytes ensures the body is buffered and returns the buffered bytes from the
+// current read position without advancing the position or copying the buffer.
+// Callers must not mutate the returned slice.
+func (b *BufferedBody) Bytes() ([]byte, error) {
+	if err := b.buffer(); err != nil {
+		return nil, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.pos >= len(b.data) {
+		return nil, nil
+	}
+	return b.data[b.pos:], nil
+}
+
 // buffer eagerly reads the entire original body into memory exactly once.
 func (b *BufferedBody) buffer() error {
 	var err error

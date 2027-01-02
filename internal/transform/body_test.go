@@ -195,3 +195,22 @@ func TestBufferedBodyFromBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "pre-buffered", string(data))
 }
+
+func TestBufferedBody_Bytes(t *testing.T) {
+	body := NewBufferedBody(io.NopCloser(strings.NewReader("hello world")), 5)
+
+	data, err := body.Bytes()
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(data))
+	require.True(t, body.Truncated())
+
+	// Calling Bytes again does not advance the read position.
+	data2, err := body.Bytes()
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(data2))
+
+	// StreamingReader still forwards both the buffered prefix and unread tail.
+	forwarded, err := io.ReadAll(body.StreamingReader())
+	require.NoError(t, err)
+	require.Equal(t, "hello world", string(forwarded))
+}
