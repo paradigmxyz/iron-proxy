@@ -355,6 +355,28 @@ or `..` segments (including `..;` and `..\` forms), or whose request target is
 not origin-form or absolute-form are rejected with `400 Bad Request` before any
 transform runs.
 
+**Wildcards elsewhere in a pattern:** Patterns that don't start with `*.` (other
+than a bare `*`) can use these:
+
+| Pattern                              | Matches                                      |
+| ------------------------------------ | -------------------------------------------- |
+| `prefix-*.example.com`               | `prefix-` followed by anything, or nothing   |
+| `prefix-?.example.com`               | `prefix-` and exactly one character          |
+| `prefix-[0-9].example.com`           | `prefix-0` to `prefix-9`                     |
+| `prefix-1[0-9].example.com`          | `prefix-10` to `prefix-19`                   |
+| `prefix-[a-z][a-z][a-z].example.com` | `prefix-` and any three letters, either case |
+
+A pattern that starts with `*.` treats the rest literally, so don't combine it
+with the wildcards above.
+
+> **Warning:** A `*` in the middle or at the end of a pattern crosses dots.
+> `prefix-*.example.com` also matches `prefix-a.b.example.com`, which may be
+> controlled by someone other than you on a shared domain. `api.example.*` also
+> matches `api.example.attacker.net`. `?` can match a dot too. Prefer character
+> classes or exact names, above all for rules that attach credentials.
+
+The same matching applies to DNS `passthrough` patterns.
+
 **Warn mode:** Set `warn: true` to observe what the allowlist would block without
 actually enforcing it. Requests that would be rejected are allowed through but
 annotated with `"action": "warn"` in the transform trace. This is useful for
